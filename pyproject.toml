@@ -1,0 +1,68 @@
+# optivibe-optiland — unofficial design skill and MCP server for Optiland (MIT).
+#
+# The [tool.ruff] / [tool.ruff.lint] sections below are copied from Optiland's
+# pyproject.toml, without Optiland's per-subpackage D102/D107 ratchet entries.
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "optivibe-optiland"
+version = "0.0.1"
+description = "Unofficial design skill and MCP server for Optiland: end-to-end lens design without writing Python."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+  "optiland==0.7.1",
+  "mcp>=2,<3",
+  "numpy",
+  "scipy",
+]
+
+[project.optional-dependencies]
+torch = ["torch"]
+gui = ["optiland[gui]==0.7.1"]
+design = ["optiland[design]==0.7.1"]
+
+[dependency-groups]
+dev = ["pytest", "pytest-xdist", "ruff"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/optivibe_optiland"]
+
+[tool.ruff]
+line-length = 88
+exclude = ["tests", "docs", "README.md", "INSTALL.md"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle
+    "F",   # Pyflakes
+    "UP",  # pyupgrade
+    "B",   # flake8-bugbear
+    "SIM", # flake8-simplify
+    "I",   # isort
+    "PYI", # pyright
+    "TC",  # type-checking
+    # pydocstyle: docstrings on every public module, class, function, method and
+    # __init__. D105 (magic methods) and the format rules (D2xx, D4xx) stay off, as
+    # in Optiland.
+    "D100", # undocumented-public-module
+    "D101", # undocumented-public-class
+    "D103", # undocumented-public-function
+    "D102", # undocumented-public-method
+    "D107", # undocumented-public-init
+]
+exclude = ["*.ipynb"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D100", "D101", "D103"]
+
+[tool.ruff.lint.isort]
+required-imports = ["from __future__ import annotations"]

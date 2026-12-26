@@ -1,0 +1,14 @@
+{
+  "name": "optivibe-optiland",
+  "owner": {
+    "name": "chuang44-tiff"
+  },
+  "description": "Unofficial design skill and MCP server for Optiland: end-to-end lens design without writing Python.",
+  "plugins": [
+    {
+      "name": "optivibe-optiland",
+      "source": "./",
+      "description": "Unofficial design skill and MCP server for Optiland: end-to-end lens design without writing Python."
+    }
+  ]
+}

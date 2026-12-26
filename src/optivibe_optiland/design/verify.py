@@ -1,0 +1,1208 @@
+"""System-level verification of a lens before any metric is measured.
+
+``verify_system`` answers one question: is this lens a well-formed, traceable system
+that matches the task's aperture, field, object distance and wavelengths? It never
+changes the lens.
+Optiland's own ``check_system`` is used for what it already checks; this module adds
+what it does not (ray finiteness, blocked fields, element edge thickness, the
+air-space clearance between elements, the match against a ``SystemSpec``).
+
+Supported: the object at infinity or at a finite distance, fields by angle, paraxial
+image height, object height or real image height, ``EPD``, ``imageFNO`` or
+``objectNA`` aperture.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import TYPE_CHECKING
+
+import numpy as np
+import optiland.backend as be
+from optiland.diagnostics import Severity, check_system
+from optiland.distribution import create_distribution
+from optiland.materials import IdealMaterial, Material
+
+from optivibe_optiland.design.result import (
+    Check,
+    GlassEdge,
+    SystemReport,
+    Verdict,
+    on_numpy,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Mapping, Sequence
+
+    from optiland.optic import Optic
+
+    from optivibe_optiland.design.criteria import SystemSpec
+
+__all__ = [
+    "Beams",
+    "element_edge",
+    "in_air",
+    "largest_semi_diameters",
+    "object_distance",
+    "trace_beams",
+    "traced_semi_diameters",
+    "verify_system",
+]
+
+
+_FIELD_FRACTIONS: tuple[float, ...] = (0.0, 0.7, 1.0)
+_RING_RAYS = 36
+_HEXAPOLAR_RINGS = 8
+_SCOPE = (
+    "the supported scope (angle, paraxial image height, object height or real image "
+    "height fields, and an EPD, imageFNO or objectNA aperture)"
+)
+# by the class name of the lens's field definition: the SystemSpec field type
+_FIELD_TYPES = {
+    "AngleField": "angle",
+    "ParaxialImageHeightField": "paraxial_image_height",
+    "ObjectHeightField": "object_height",
+    "RealImageHeightField": "real_image_height",
+}
+# Warnings of ``check_system`` that fail the system check here.
+_PROMOTED_CODES = frozenset({"OPT008", "OPT011", "OPT012"})
+
+
+def _f(value: object) -> float:
+    """Convert a backend scalar or 1-element array to a Python float."""
+    return float(np.ravel(be.to_numpy(value))[0])
+
+
+def _arr(value: object) -> np.ndarray:
+    return np.asarray(be.to_numpy(value), dtype=float).ravel()
+
+
+def _is_air(material: object, wavelength: float) -> bool:
+    return (
+        isinstance(material, IdealMaterial)
+        and abs(_f(material.n(wavelength)) - 1.0) < 1e-12
+        and abs(_f(material.k(wavelength))) < 1e-12
+    )
+
+
+def in_air(lens: Optic, material: object) -> bool:
+    """True if the index of ``material`` at the primary wavelength is that of air.
+
+    Args:
+        lens: The lens, for its primary wavelength.
+        material: A material of one of its surfaces.
+
+    Returns:
+        True for an index within 1e-3 of 1. False otherwise, also for an index
+        that is not finite or cannot be read.
+    """
+    try:
+        n = _f(material.n(lens.primary_wavelength))
+    except Exception:  # noqa: BLE001 - an index nobody can read is not that of air
+        return False
+    return math.isfinite(n) and abs(n - 1.0) <= 1e-3
+
+
+def field_within_tolerance(max_field: float, system: SystemSpec) -> bool:
+    """True if the lens's full field is within ``field_rel_tol`` of the task's."""
+    return (
+        abs(max_field - system.field_max) / abs(system.field_max)
+        <= system.field_rel_tol
+    )
+
+
+def _check_system_checks(lens: Optic) -> tuple[list[Check], list[str]]:
+    """Run Optiland's ``check_system``; sort its findings into failures and warnings."""
+    fails: list[Check] = []
+    notes: list[str] = []
+    try:
+        report = check_system(lens)
+    except Exception as exc:  # noqa: BLE001 - a broken lens must become a verdict
+        return [
+            Check(
+                "check_system",
+                "fail",
+                f"check_system raised {type(exc).__name__}: {exc}",
+            )
+        ], []
+    for d in report.diagnostics:
+        name = f"check_system_{d.code}"
+        text = f"{d.code}: {d.message}"
+        if d.severity is Severity.ERROR or d.code in _PROMOTED_CODES:
+            fails.append(Check(name, "fail", text))
+        elif d.code == "OPT010":
+            surface = lens.surfaces.surfaces[d.where]
+            wl = (
+                float(lens.wavelengths.get_wavelengths()[0])
+                if lens.wavelengths
+                else 0.55
+            )
+            if _f(surface.thickness) == 0.0 and _is_air(surface.material_post, wl):
+                continue  # a zero-thickness air gap is legitimate (dummy surfaces)
+            fails.append(Check(name, "fail", text))
+        else:
+            notes.append(text)
+    return fails, notes
+
+
+def _field_type(lens: Optic) -> str:
+    """Return the class name of the lens's field definition, or "none"."""
+    definition = lens.fields.field_definition
+    return type(definition).__name__ if definition is not None else "none"
+
+
+def object_distance(lens: Optic) -> float:
+    """Return the distance along z from the object to the first surface, in mm.
+
+    Args:
+        lens: A lens with an object surface and a surface after it.
+
+    Returns:
+        The distance, ``inf`` for an object at infinity and ``-inf`` for one
+        at infinity behind the first surface.
+    """
+    if lens.object_surface.is_infinite:
+        behind = _f(lens.object_surface.geometry.cs.z) == math.inf
+        return -math.inf if behind else math.inf
+    return _f(lens.surfaces.surfaces[1].geometry.cs.z) - _f(
+        lens.object_surface.geometry.cs.z
+    )
+
+
+def _na_in_range(lens: Optic) -> bool:
+    try:
+        return 0.0 < _f(lens.aperture.value) < 1.0
+    except Exception:  # noqa: BLE001 - a value that is no number is out of range
+        return False
+
+
+def _scope_problems(lens: Optic, system: SystemSpec | None = None) -> list[str]:
+    problems = []
+    field_type = _field_type(lens)
+    if field_type not in _FIELD_TYPES:
+        problems.append(
+            f"field type {field_type} is not an angle, paraxial image height, object "
+            "height or real image height field"
+        )
+    ap_type = lens.aperture.ap_type
+    if ap_type not in ("EPD", "imageFNO", "objectNA"):
+        problems.append(f"aperture type {ap_type} is not EPD, imageFNO or objectNA")
+    elif ap_type == "objectNA" and not _na_in_range(lens):
+        problems.append("the objectNA value must be above 0 and below 1")
+    # real ray aiming launches another cone than such a lens has, so the sizes
+    # the checks take from it are not those of its beam
+    if lens.obj_space_telecentric:
+        problems.append("telecentric object space is not supported")
+    if lens.object_surface is None:
+        problems.append("the lens has no object surface")
+        return problems
+    distance = object_distance(lens)
+    if not distance > 0.0:
+        problems.append(f"the object distance is {distance:g} mm; it must be above 0")
+    elif math.isinf(distance) and field_type == "ObjectHeightField":
+        problems.append("object_height needs an object at a finite distance")
+    if ap_type == "objectNA" and math.isinf(distance):
+        problems.append("objectNA needs an object at a finite distance")
+    of_na = ap_type == "objectNA" or getattr(system, "aperture_type", "") == "objectNA"
+    # the NA is read as the sine of the half cone, which it is in air alone
+    if of_na and not in_air(lens, lens.object_surface.material_post):
+        problems.append("objectNA needs air in object space")
+    return problems
+
+
+class _Traces:
+    """Per-field, per-wavelength trace results gathered for the checks that follow."""
+
+    def __init__(self) -> None:
+        self.failures: list[Check] = []
+        self.vignetted: dict[float, float] = {}
+        self.radii: dict[int, float] = {}
+        self.complete = True  # no traced ray was lost
+
+    def merge_radii(self, radii: Mapping[int, float]) -> None:
+        for k, size in radii.items():
+            self.radii[k] = max(self.radii.get(k, 0.0), size)
+
+    def add_radii(self, lens: Optic, alive: np.ndarray) -> None:
+        group = lens.surfaces
+        xs, ys = (
+            np.asarray(be.to_numpy(group.x), float),
+            np.asarray(be.to_numpy(group.y), float),
+        )
+        for k in range(xs.shape[0]):
+            r = np.hypot(xs[k], ys[k])[alive]
+            r = r[np.isfinite(r)]
+            if r.size:
+                self.radii[k] = max(self.radii.get(k, 0.0), float(r.max()))
+
+
+def _bundle_state(rays: object) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Return (alive, clipped, nonfinite_unclipped) for traced image-plane rays."""
+    i = _arr(rays.i)
+    clipped = i == 0
+    coords = np.stack(
+        [_arr(rays.x), _arr(rays.y), _arr(rays.L), _arr(rays.M), _arr(rays.N)]
+    )
+    finite = np.all(np.isfinite(coords), axis=0)
+    bad = ~finite & ~clipped
+    alive = finite & np.isfinite(i) & (i > 0)
+    return alive, clipped, bool(bad.any())
+
+
+def _bundles(lens: Optic, frac: float, wl: float) -> tuple[Callable[[], object], ...]:
+    """Thunks that trace the chief ray, the marginal ring and the hexapolar bundle."""
+    t = np.linspace(0.0, 2.0 * np.pi, _RING_RAYS, endpoint=False)
+
+    def chief() -> object:
+        return lens.trace_generic(Hx=0.0, Hy=frac, Px=0.0, Py=0.0, wavelength=wl)
+
+    def ring() -> object:
+        return lens.trace_generic(
+            Hx=np.zeros_like(t),
+            Hy=np.full_like(t, frac),
+            Px=np.cos(t),
+            Py=np.sin(t),
+            wavelength=wl,
+        )
+
+    def hexapolar() -> object:
+        return lens.trace(
+            Hx=0.0,
+            Hy=frac,
+            wavelength=wl,
+            num_rays=_HEXAPOLAR_RINGS,
+            distribution="hexapolar",
+        )
+
+    return chief, ring, hexapolar
+
+
+def _groups(lens: Optic) -> tuple[tuple[int, ...], ...] | None:
+    """Which of chief ray (0), ring (1) and bundle (2) of a field share a trace.
+
+    Rays share a trace only when Optiland treats them alike, alone or together.
+    With paraxial aiming no ray is solved for, so all three do. The iterative
+    solve has one step scale for all its rays, the largest target on the stop:
+    ring and bundle have the same, the chief ray alone can have another step
+    scale. Everything else takes three traces: robust aiming decides by the whole
+    bundle, and ``trace`` recomputes the intensity of polarized rays, which
+    ``trace_generic`` does not. Both apply the vignetting factors of the field.
+
+    Args:
+        lens: The lens. It is not modified.
+
+    Returns:
+        The rays of each trace, or None for the three traces.
+    """
+    if lens.polarization != "ignore":
+        return None
+    mode = lens.ray_tracer.ray_aiming_config["mode"]
+    return {"paraxial": ((0, 1, 2),), "iterative": ((0,), (1, 2))}.get(mode)
+
+
+def _pupil_points() -> tuple[tuple[np.ndarray, np.ndarray], ...]:
+    """Pupil coordinates of chief ray, marginal ring and hexapolar bundle."""
+    t = np.linspace(0.0, 2.0 * np.pi, _RING_RAYS, endpoint=False)
+    bundle = create_distribution("hexapolar")
+    bundle.generate_points(_HEXAPOLAR_RINGS)
+    return (
+        (np.zeros(1), np.zeros(1)),
+        (np.cos(t), np.sin(t)),
+        (_arr(bundle.x), _arr(bundle.y)),
+    )
+
+
+def _trace_grouped(
+    lens: Optic, frac: float, wl: float, sizes: _Traces
+) -> list[tuple[np.ndarray, np.ndarray, bool]] | None:
+    """Trace one field and wavelength with fewer traces than three.
+
+    Args:
+        lens: The lens. It is not modified.
+        frac: The field fraction.
+        wl: The wavelength in um.
+        sizes: An empty record, filled with the semi-diameters of these rays.
+
+    Returns:
+        The states of chief ray, ring and bundle, as :func:`_bundle_state` gives
+        them for a trace of each. None when the three traces have to judge: the
+        lens is not grouped, a ray is bad, or no ray of a grouped trace
+        comes through. ``sizes`` then counts for nothing.
+
+    Raises:
+        Exception: Whatever a trace raises; the three traces then judge, too.
+    """
+    groups = _groups(lens)
+    if groups is None:
+        return None
+    points = _pupil_points()
+    states = []
+    for group in groups:
+        px = np.concatenate([points[part][0] for part in group])
+        py = np.concatenate([points[part][1] for part in group])
+        rays = lens.trace_generic(
+            Hx=np.zeros_like(px),
+            Hy=np.full_like(px, frac),
+            Px=px,
+            Py=py,
+            wavelength=wl,
+        )
+        alive, clipped, bad = _bundle_state(rays)
+        if bad or (len(group) > 1 and not alive.any()):
+            return None
+        sizes.add_radii(lens, alive)
+        ends = np.cumsum([points[part][0].size for part in group])[:-1]
+        states.extend(
+            (a, c, False)
+            for a, c in zip(np.split(alive, ends), np.split(clipped, ends), strict=True)
+        )
+    return states
+
+
+def _trace_all(lens: Optic, wavelengths: Sequence[float], primary: float) -> _Traces:
+    out = _Traces()
+    for frac in _FIELD_FRACTIONS:
+        for wl in wavelengths:
+            where = f"field {frac:.1f} at wavelength {wl:g} um"
+            sizes = _Traces()
+            try:
+                states = _trace_grouped(lens, frac, wl, sizes)
+            except Exception:  # noqa: BLE001 - the three traces below judge it
+                states = None
+            if states is not None:
+                out.merge_radii(sizes.radii)
+            else:
+                states = []
+                try:
+                    for run in _bundles(lens, frac, wl):
+                        state = _bundle_state(run())
+                        # the surface record belongs to the trace just run
+                        out.add_radii(lens, state[0])
+                        states.append(state)
+                except Exception as exc:  # noqa: BLE001 - any error is a failed trace
+                    text = (
+                        f"tracing raised {type(exc).__name__} at {where}: "
+                        f"{str(exc)[:120]}"
+                    )
+                    out.failures.append(Check("trace_error", "fail", text))
+                    out.complete = False
+                    continue
+            if not all(s[0].all() for s in states):
+                out.complete = False
+            if any(s[2] for s in states):
+                text = (
+                    "non-finite image-plane position or direction on an unclipped ray "
+                    f"at {where}"
+                    " (TIR or a missed surface)"
+                )
+                out.failures.append(Check("trace_nonfinite", "fail", text))
+            elif not any(s[0].any() for s in states):
+                out.failures.append(
+                    Check("field_blocked", "fail", f"every ray is blocked at {where}")
+                )
+            elif abs(wl - primary) < 1e-12:
+                out.vignetted[frac] = float(states[2][1].mean())
+    return out
+
+
+def _aimed_radii(
+    lens: Optic, wavelengths: Sequence[float], primary: float
+) -> tuple[dict[int, float], bool, str | None]:
+    """Trace a copy of the lens with robust ray aiming, which fills the real stop.
+
+    The default (paraxial) aiming can miss the stop off axis, so that its beam can
+    be narrower or wider than the one that fills the stop.
+
+    Args:
+        lens: The lens, aimed with the paraxial method. It is not modified.
+        wavelengths: Its wavelengths in um.
+        primary: Its primary wavelength in um.
+
+    Returns:
+        The semi-diameters per surface, whether no ray was lost, and None; or,
+        when the lens could not be copied, aimed or traced, no sizes, False and the
+        ``real_aiming`` warning.
+    """
+    cause = ""
+    try:
+        aimed = copy.deepcopy(lens)
+        aimed.ray_tracer.set_aiming("robust")
+        traces = _trace_all(aimed, wavelengths, primary)
+    except Exception as exc:  # noqa: BLE001 - never the check's own failure
+        why = f"{type(exc).__name__}: {str(exc)[:120]}"
+    else:
+        if not traces.failures:
+            return traces.radii, traces.complete, None
+        why = traces.failures[0].why
+        cause = (
+            "Either the beam is blocked, misses a surface or is totally reflected "
+            "in the real lens, or the aiming did not converge. "
+        )
+    return (
+        {},
+        False,
+        (
+            "real_aiming: the beam that fills the stop could not be traced "
+            f"({why}). {cause}The sizes here are those of the paraxial aiming, whose "
+            "beam can be narrower. Tell the user."
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class Beams:
+    """What the rays of one lens say, so that it can be judged more than once.
+
+    Attributes:
+        failures: One failing check per field and wavelength that did not trace.
+        vignetted: The share of pupil rays lost per traced field, at the primary
+            wavelength, of the lens's own aiming.
+        radii: The semi-diameter in mm per surface of the beam that fills the
+            real stop, as ``verify_system`` judges with it; None when a trace
+            failed.
+        aiming_note: The ``real_aiming`` warning, when the beam that fills the
+            stop of a lens with paraxial aiming could not be traced; else None.
+    """
+
+    failures: tuple[Check, ...]
+    vignetted: Mapping[float, float]
+    radii: Mapping[int, float] | None
+    aiming_note: str | None
+
+
+def _beams(lens: Optic) -> Beams:
+    """Trace a lens that passed the early checks of ``verify_system``.
+
+    The sizes of a second trace that lost no ray stand in place of the lens's own;
+    of one that lost a ray, each surface has the larger of the two.
+    """
+    wavelengths = [float(w) for w in lens.wavelengths.get_wavelengths()]
+    traces = _trace_all(lens, wavelengths, float(lens.primary_wavelength))
+    radii = None if traces.failures else traces.radii
+    aiming_note = None
+    if radii is not None and lens.ray_tracer.ray_aiming_config["mode"] == "paraxial":
+        real, complete, aiming_note = _aimed_radii(
+            lens, wavelengths, float(lens.primary_wavelength)
+        )
+        radii = dict(radii)
+        for k, size in real.items():
+            # a beam with lost rays does not say how wide the full one is
+            radii[k] = size if complete else max(radii.get(k, 0.0), size)
+    return Beams(
+        tuple(traces.failures),
+        MappingProxyType(dict(traces.vignetted)),
+        None if radii is None else MappingProxyType(dict(radii)),
+        aiming_note,
+    )
+
+
+@on_numpy
+def trace_beams(lens: Optic) -> Beams | None:
+    """Trace a lens once, for one or more calls of ``verify_system``.
+
+    Args:
+        lens: The lens to trace. It is not modified.
+
+    Returns:
+        What its rays say, or None when ``verify_system`` would answer before it
+        traces: ``check_system`` fails, or the lens is outside the supported scope.
+    """
+    if _check_system_checks(lens)[0] or _scope_problems(lens):
+        return None
+    return _beams(lens)
+
+
+@on_numpy
+def traced_semi_diameters(lens: Optic) -> tuple[dict[int, float], bool]:
+    """Measure how far out on each surface the rays of a lens come through.
+
+    It traces the fields, wavelengths and rays of :func:`trace_beams`, on any
+    lens: the scope of ``verify_system`` is not asked, and a field that does not
+    trace costs its own rays only. With paraxial aiming a copy is traced with
+    robust aiming too: its sizes stand alone when it lost no ray and failed
+    nowhere, else each surface has the larger of the two.
+
+    Args:
+        lens: The lens. It is not modified.
+
+    Returns:
+        The largest height in mm per surface of the rays that came through, and
+        whether every field and wavelength could be traced, by both traces.
+    """
+    lens = copy.deepcopy(lens)
+    wavelengths = [float(w) for w in lens.wavelengths.get_wavelengths()]
+    primary = float(lens.primary_wavelength)
+    own = _trace_all(lens, wavelengths, primary)
+    radii = dict(own.radii)
+    whole = not own.failures
+    if lens.ray_tracer.ray_aiming_config["mode"] == "paraxial":
+        try:
+            aimed = copy.deepcopy(lens)
+            aimed.ray_tracer.set_aiming("robust")
+            real = _trace_all(aimed, wavelengths, primary)
+        except Exception:  # noqa: BLE001 - the own sizes, said to be short
+            return radii, False
+        whole = whole and not real.failures
+        alone = real.complete and not real.failures
+        for k, size in real.radii.items():
+            radii[k] = size if alone else max(radii.get(k, 0.0), size)
+    return radii, whole
+
+
+def _glass_slabs(lens: Optic) -> list[int]:
+    """Indices of surfaces followed by a non-air medium (each slab's front surface)."""
+    wl = lens.primary_wavelength
+    surfaces = lens.surfaces.surfaces
+    return [
+        k
+        for k in range(1, len(surfaces) - 1)
+        if not _is_air(surfaces[k].material_post, wl)
+    ]
+
+
+def _count_elements(lens: Optic, slabs: list[int]) -> int:
+    """Air-spaced glass groups: a cemented doublet counts once."""
+    return sum(1 for n, k in enumerate(slabs) if n == 0 or slabs[n - 1] != k - 1)
+
+
+def _rim_edge(
+    surfaces: Sequence, k: int, short: int, t: float, sags: tuple[float, float]
+) -> float | None:
+    """Edge thickness of an element with a flat rim on a face that ends early.
+
+    Args:
+        surfaces: The lens's surfaces.
+        k: The front surface of the element.
+        short: The one of ``k`` and ``k + 1`` that has no sag at the common height.
+        t: Centre thickness.
+        sags: The own size of ``short`` and the other face's sag at the common
+            height.
+
+    Returns:
+        The smaller of the thickness at the own size and at the common height; NaN
+        when one of them is not finite; None when ``short`` has no sag at its own
+        size or does not make the glass thicker outwards there.
+    """
+    own, far = sags
+    back_is_short = short == k + 1
+    flat = _f(surfaces[short].geometry.sag(0.0, own))
+    hollow = flat > 0.0 if back_is_short else flat < 0.0
+    if not (math.isfinite(flat) and hollow):
+        return None
+    near = _f(surfaces[k if back_is_short else k + 1].geometry.sag(0.0, own))
+    if back_is_short:
+        at_own, at_height = t + flat - near, t + flat - far
+    else:
+        at_own, at_height = t + near - flat, t + far - flat
+    if not (math.isfinite(at_own) and math.isfinite(at_height)):
+        return math.nan
+    return min(at_own, at_height)
+
+
+def _common_edge(
+    surfaces: Sequence, k: int, t: float, height: float
+) -> tuple[float, int | None, float]:
+    """Edge thickness of an element with both faces read at one height.
+
+    Args:
+        surfaces: The lens's surfaces.
+        k: The front surface of the element.
+        t: Centre thickness.
+        height: The height both faces are read at.
+
+    Returns:
+        The edge thickness, not finite when a face has no finite sag there; the
+        one of ``k`` and ``k + 1`` without one when exactly one has none, else
+        None; and the other face's sag, NaN when there is no such face.
+    """
+    front = _f(surfaces[k].geometry.sag(0.0, height))
+    back = _f(surfaces[k + 1].geometry.sag(0.0, height))
+    edge = t + back - front
+    if math.isfinite(edge) or math.isfinite(front) == math.isfinite(back):
+        return edge, None, math.nan
+    if math.isfinite(front):
+        return edge, k + 1, front
+    return edge, k, back
+
+
+@on_numpy
+def element_edge(
+    lens: Optic, k: int, sizes: Mapping[int, float]
+) -> tuple[float | None, int | None]:
+    """Edge thickness of one element at these beam sizes, as ``verify_system``.
+
+    Both faces are read at the larger of their two sizes. A face without a sag
+    there takes a flat rim at its own size.
+
+    Args:
+        lens: The lens. It is not modified.
+        k: The front surface of the element.
+        sizes: Surface index to the semi-diameter in mm of its beam.
+
+    Returns:
+        The edge thickness in mm, None when the one face without a sag can take
+        no rim; and that face, None when neither or both faces are without a sag.
+        With both the thickness is not finite.
+    """
+    surfaces = lens.surfaces.surfaces
+    t = _f(surfaces[k].thickness)
+    height = max(sizes.get(k, 0.0), sizes.get(k + 1, 0.0))
+    edge, short, far = _common_edge(surfaces, k, t, height)
+    if short is not None:
+        edge = _rim_edge(surfaces, k, short, t, (sizes.get(short, 0.0), far))
+    return edge, short
+
+
+def _rim_warning(
+    surfaces: Sequence, k: int, short: int, height: float, own: float, edge: float
+) -> str:
+    radius = getattr(surfaces[short].geometry, "radius", None)
+    bracket = ""
+    if radius is not None and math.isfinite(_f(radius)):
+        bracket = f" (radius {abs(_f(radius)):.2f} mm)"
+    other = k if short == k + 1 else k + 1
+    return (
+        f"edge_rim: the element at surface {k} is judged with a flat rim: surface "
+        f"{short}{bracket} ends before the {height:.2f} mm of surface {other}; its "
+        f"own beam needs {own:.2f} mm. Edge with the rim {edge:.2f} mm. Tell the "
+        "user."
+    )
+
+
+def _thickness_checks(
+    lens: Optic,
+    slabs: list[int],
+    radii: Mapping[int, float] | None,
+    edges: list[GlassEdge] | None = None,
+) -> tuple[list[Check], list[str]]:
+    """Check each element's centre and edge; also the flat rims that were used.
+
+    ``edges``, when given, gets one entry per glass, and none when ``radii`` is
+    None.
+    """
+    checks: list[Check] = []
+    rims: list[str] = []
+    found: list[GlassEdge] = []
+    surfaces = lens.surfaces.surfaces
+    for k in slabs:
+        t = _f(surfaces[k].thickness)
+        if not t > 0.0:
+            checks.append(
+                Check(
+                    f"center_thickness_s{k}",
+                    "fail",
+                    f"surface {k} glass thickness is {t:g} mm",
+                )
+            )
+            found.append(GlassEdge(k, None, ""))
+            continue
+        if radii is None:
+            continue
+        h = max(radii.get(k, 0.0), radii.get(k + 1, 0.0))
+        short = None
+        try:
+            edge, short, far = _common_edge(surfaces, k, t, h)
+            if short is not None:
+                own = radii.get(short, 0.0)
+                edge = _rim_edge(surfaces, k, short, t, (own, far))
+        except Exception as exc:  # noqa: BLE001
+            checks.append(
+                Check(
+                    f"edge_thickness_s{k}",
+                    "fail",
+                    f"sag at height {h if short is None else own:.3f} mm raised "
+                    f"{type(exc).__name__}: {str(exc)[:80]}",
+                )
+            )
+            found.append(GlassEdge(k, None, ""))
+            continue
+        if edge is None or not math.isfinite(edge):
+            found.append(GlassEdge(k, None, ""))
+            why = (
+                f": the beam is larger than the radius of surface {short} allows"
+                if edge is None
+                else " (sag NaN)"
+            )
+            checks.append(
+                Check(
+                    f"edge_thickness_s{k}",
+                    "fail",
+                    f"edge thickness of the element at surface {k} is not finite{why}",
+                )
+            )
+        else:
+            where = f"at semi-diameter {h:.3f} mm"
+            if short is not None:
+                where = f"with a flat rim on surface {short}"
+            found.append(GlassEdge(k, edge, where))
+            if edge <= 0.0:
+                if short is None:
+                    where += f" (centre {t:.4f} mm, surfaces {k}-{k + 1})"
+                checks.append(
+                    Check(
+                        f"edge_thickness_s{k}",
+                        "fail",
+                        f"edge thickness {edge:.4f} mm <= 0 {where}",
+                    )
+                )
+                continue
+            if short is not None:
+                rims.append(
+                    _rim_warning(surfaces, k, short, h, radii.get(short, 0.0), edge)
+                )
+            checks.append(
+                Check(
+                    f"edge_thickness_s{k}",
+                    "pass",
+                    f"edge thickness {edge:.4f} mm {where}",
+                )
+            )
+    if edges is not None and radii is not None:
+        edges.extend(found)
+    return checks, rims
+
+
+def _air_space_checks(lens: Optic, radii: Mapping[int, float] | None) -> list[Check]:
+    """Check the air spaces between two elements for touch or crossing.
+
+    A space is a maximal run of consecutive air gaps among the gaps
+    ``1..N-3``, so both bounding surfaces are optical surfaces ``1..N-2``; a
+    run is judged only when it lies between two elements: ``k >= 2`` and
+    neither bounding surface faces air (the material after ``surfaces[k - 1]``
+    and after ``surfaces[j + 1]`` are both non-air). A space bounded by the
+    object side, a stop or a dummy is never judged. For a judged space the air
+    must be more than 0 on axis and at the edge, where
+    ``edge = t + sag_last(0, h) - sag_first(0, h)``, ``t`` is the summed
+    thickness of the run's gaps and ``h = min(radii[k], radii[j + 1])`` (two
+    separate elements overlap only out to the smaller radius). Scope: sag is
+    taken as monotonic over ``0..h``, so the clearance is at least
+    ``min(axis, edge)``; an interior minimum of a meniscus air space is out of
+    scope. Nothing is checked when a trace failed (``radii is None``) or when
+    any surface ``1..N-2`` is reflective.
+
+    Args:
+        lens: The lens to check. It is not modified.
+        radii: The traced semi-diameters per surface, or ``None`` when a
+            trace failed.
+
+    Returns:
+        One failing check per judged space whose on-axis or edge thickness is
+        0 or less, each named ``edge_thickness_air_s{k}`` for the space's
+        first surface ``k``.
+    """
+    if radii is None:
+        return []
+    surfaces = lens.surfaces.surfaces
+    n = len(surfaces)
+    for surface in surfaces[1 : n - 1]:
+        model = getattr(surface, "interaction_model", None)
+        if getattr(model, "is_reflective", False):
+            return []
+    wl = lens.primary_wavelength
+    checks: list[Check] = []
+    gap = 1
+    while gap <= n - 3:
+        if not _is_air(surfaces[gap].material_post, wl):
+            gap += 1
+            continue
+        k = gap
+        j = gap
+        while j + 1 <= n - 3 and _is_air(surfaces[j + 1].material_post, wl):
+            j += 1
+        gap = j + 1
+        last = j + 1
+        if k < 2:
+            continue
+        if _is_air(surfaces[k - 1].material_post, wl):
+            continue
+        if _is_air(surfaces[last].material_post, wl):
+            continue
+        t = sum(_f(surfaces[i].thickness) for i in range(k, j + 1))
+        h = min(radii.get(k, 0.0), radii.get(last, 0.0))
+        try:
+            first_sag = _f(surfaces[k].geometry.sag(0.0, h))
+            last_sag = _f(surfaces[last].geometry.sag(0.0, h))
+        except Exception as exc:  # noqa: BLE001
+            checks.append(
+                Check(
+                    f"edge_thickness_air_s{k}",
+                    "fail",
+                    f"air space s{k}-s{last}: sag at height {h:.3f} mm raised "
+                    f"{type(exc).__name__}: {str(exc)[:80]}",
+                )
+            )
+            continue
+        edge = t + last_sag - first_sag
+        if not math.isfinite(edge):
+            checks.append(
+                Check(
+                    f"edge_thickness_air_s{k}",
+                    "fail",
+                    f"air space s{k}-s{last} edge is not finite (sag NaN)",
+                )
+            )
+        elif t <= 0.0:
+            checks.append(
+                Check(
+                    f"edge_thickness_air_s{k}",
+                    "fail",
+                    f"air space s{k}-s{last} is {t:.4f} mm on axis: the "
+                    "elements touch or cross at the vertex",
+                )
+            )
+        elif edge <= 0.0:
+            checks.append(
+                Check(
+                    f"edge_thickness_air_s{k}",
+                    "fail",
+                    f"air space s{k}-s{last} edge {edge:.4f} mm <= 0 at "
+                    f"semi-diameter {h:.3f} mm (air {t:.4f} mm on axis): the "
+                    "elements touch or cross",
+                )
+            )
+    return checks
+
+
+def _distance_text(distance: float) -> str:
+    return "at infinity" if distance == math.inf else f"at {distance:g} mm"
+
+
+def _distance_check(lens: Optic, system: SystemSpec) -> Check:
+    got = object_distance(lens)
+    want = system.object_distance_mm
+    have = f"the object is {_distance_text(got)}"
+    if want is None:
+        ok = got == math.inf
+        need = "as the task needs" if ok else "the task needs it at infinity"
+    else:
+        tol = system.object_distance_rel_tol
+        ok = abs(got - want) / want <= tol  # never for a lens at infinity
+        need = f"the task needs it at {want:g} mm +/- {100.0 * tol:g} %"
+    return Check("match_object_distance", "pass" if ok else "fail", f"{have}, {need}")
+
+
+class _NoAperture(Exception):
+    """A lens without the aperture a task asks for; the message is the reason."""
+
+
+def _require_pupil(value: float, what: str) -> None:
+    """Raise ``_NoAperture`` for a pupil number that is not finite."""
+    if math.isinf(value):
+        raise _NoAperture("the entrance pupil is at infinity")
+    if math.isnan(value):
+        raise _NoAperture(f"the entrance pupil {what} is not finite")
+
+
+def _aperture(lens: Optic, aperture_type: str) -> tuple[float, str]:
+    """The lens's value of the task's kind of aperture, and what it is called."""
+    of_na = lens.aperture.ap_type == "objectNA"
+    if aperture_type == "objectNA":
+        what = "object-side NA"
+        if of_na:
+            return _f(lens.aperture.value), what
+        if math.isinf(object_distance(lens)):
+            raise _NoAperture(
+                "the lens has its object at infinity, so it has no object-side NA"
+            )
+        z = abs(
+            _f(lens.paraxial.entrance_pupil_axial_position())
+            - _f(lens.object_surface.geometry.cs.z)
+        )
+        # before atan2, which gives a number for infinities
+        _require_pupil(z, "position")
+        epd = _f(lens.paraxial.EPD())
+        _require_pupil(epd, "diameter")
+        if z == 0.0:
+            raise _NoAperture("the entrance pupil is at the object")
+        return math.sin(math.atan2(abs(epd) / 2.0, z)), what
+    if of_na:
+        # an F/# of 0 would say nothing of a pupil without a size
+        epd = _f(lens.paraxial.EPD())
+        _require_pupil(epd, "diameter")
+        if epd == 0.0:
+            raise _NoAperture("the entrance pupil is at the object")
+    if aperture_type == "FNO":
+        return _f(lens.paraxial.FNO()), "paraxial F/#"
+    return _f(lens.paraxial.EPD()), "entrance pupil diameter (mm)"
+
+
+def _match_checks(lens: Optic, system: SystemSpec, slabs: list[int]) -> list[Check]:
+    checks: list[Check] = []
+
+    def rel(name: str, got: float, want: float, tol: float, what: str) -> None:
+        err = abs(got - want) / abs(want)
+        verdict: Verdict = "pass" if err <= tol else "fail"
+        checks.append(
+            Check(
+                name,
+                verdict,
+                f"{what} is {got:.5g}, the task needs {want:g} +/- {tol:.2%}",
+            )
+        )
+
+    try:
+        got, what = _aperture(lens, system.aperture_type)
+    except _NoAperture as exc:
+        checks.append(Check("match_aperture", "fail", str(exc)))
+    except Exception as exc:  # noqa: BLE001 - a reading that raises fails the row
+        why = f"the aperture cannot be read: {type(exc).__name__}: {str(exc)[:160]}"
+        checks.append(Check("match_aperture", "fail", why))
+    else:
+        rel(
+            "match_aperture",
+            got,
+            system.aperture_value,
+            system.aperture_rel_tol,
+            what,
+        )
+    rel(
+        "match_field",
+        _f(lens.fields.max_field),
+        system.field_max,
+        system.field_rel_tol,
+        f"full field ({system.field_unit})",
+    )
+    checks.append(_distance_check(lens, system))
+
+    tol = system.wavelength_tol_um
+    have = sorted(float(w) for w in lens.wavelengths.get_wavelengths())
+    want = sorted(system.wavelengths_um)
+    unmatched = [w for w in want if not any(abs(w - h) <= tol for h in have)]
+    extra = [h for h in have if not any(abs(w - h) <= tol for w in want)]
+    # 1-to-1: a duplicated wavelength would pass a set test and double its weight
+    count_ok = len(have) == len(want) and all(
+        abs(h - w) <= tol for h, w in zip(have, want, strict=True)
+    )
+    primary_ok = (
+        abs(float(lens.primary_wavelength) - system.primary_wavelength_um) <= tol
+    )
+    if unmatched or extra or not count_ok or not primary_ok:
+        parts = []
+        if not count_ok and not unmatched and not extra:
+            parts.append(
+                f"lens has {len(have)} wavelengths {have}, task has {len(want)} "
+                "(duplicate?)"
+            )
+        if unmatched:
+            parts.append(f"missing {unmatched}")
+        if extra:
+            parts.append(f"extra {extra}")
+        if not primary_ok:
+            parts.append(
+                f"primary is {float(lens.primary_wavelength):g}, "
+                f"needs {system.primary_wavelength_um:g}"
+            )
+        checks.append(
+            Check("match_wavelengths", "fail", "wavelengths: " + "; ".join(parts))
+        )
+    else:
+        checks.append(
+            Check("match_wavelengths", "pass", f"wavelengths {have} um match")
+        )
+
+    if system.require_real_glass:
+        surfaces = lens.surfaces.surfaces
+        wl = lens.primary_wavelength
+        bad = [
+            f"surface {k} ({type(surfaces[k].material_post).__name__})"
+            for k in range(1, len(surfaces) - 1)
+            if not _is_air(surfaces[k].material_post, wl)
+            and not isinstance(surfaces[k].material_post, Material)
+        ]
+        if bad:
+            checks.append(
+                Check(
+                    "real_glass",
+                    "fail",
+                    "model glass where a catalog glass is required: " + ", ".join(bad),
+                )
+            )
+        else:
+            checks.append(
+                Check("real_glass", "pass", "every glass is a catalog material")
+            )
+    return checks
+
+
+def _verdict(checks: Sequence[Check]) -> tuple[Verdict, str]:
+    bad = [c for c in checks if c.verdict != "pass"]
+    if not bad:
+        return "pass", "system is traceable and matches the task"
+    kind: Verdict = "fail" if any(c.verdict == "fail" for c in bad) else "refused"
+    return kind, "; ".join(c.why for c in bad[:3]) + (" ..." if len(bad) > 3 else "")
+
+
+@on_numpy
+def verify_system(
+    lens: Optic,
+    system: SystemSpec | None = None,
+    at_least: Mapping[int, float] | None = None,
+    beams: Beams | None = None,
+) -> SystemReport:
+    """Check that a lens is traceable and, optionally, matches a task's system spec.
+
+    A system whose field type is not the lens's is refused before any trace.
+
+    The lens is read, never modified. Aperture-clipped rays (intensity 0) are vignetted,
+    not failed; a ray that is non-finite while still carrying intensity is a failure.
+
+    Glass edges and air spaces are judged with the beam that fills the real stop: a
+    lens with paraxial ray aiming is traced a second time on a copy with robust
+    aiming, and when no ray of it is lost, the sizes are those of that trace, also
+    where the paraxial beam is wider; when an aperture or a surface stops some of
+    its rays, each surface has the larger of its two sizes. When that trace fails,
+    the sizes are those of the paraxial aiming and the last warning, ``real_aiming``,
+    says so. Every other check and the vignetted share come from the lens's own
+    aiming.
+
+    Args:
+        lens: The lens to verify.
+        system: The aperture, field, object distance and wavelengths the lens must
+            match. ``None`` skips
+            the match.
+        at_least: Semi-diameters in mm the surfaces have at the least, keyed by
+            surface number. The edge and air-space checks use the larger of this
+            and the traced value; one that is not finite or not above 0 counts as
+            none. ``semi_diameters`` of the report stays what this lens's own rays,
+            aimed as above, need. Not used when a trace failed.
+        beams: What ``trace_beams`` gave for this lens or an equal copy of it;
+            the lens is then not traced again. ``None`` traces it here. The
+            answers that need no trace come first, with or without beams.
+
+    Returns:
+        A report whose verdict is ``"pass"``, ``"fail"`` (the lens is broken or does not
+        match) or ``"refused"`` (outside the supported scope, so nothing was judged).
+    """
+    fails, notes = _check_system_checks(lens)
+    if fails:
+        verdict, why = _verdict(fails)
+        return SystemReport(
+            verdict,
+            why,
+            tuple(fails),
+            tuple(notes),
+            MappingProxyType({}),
+            MappingProxyType({}),
+        )
+
+    problems = _scope_problems(lens, system)
+    if problems:
+        why = f"outside {_SCOPE}: " + "; ".join(problems)
+        return SystemReport(
+            "refused",
+            why,
+            (Check("scope", "refused", why),),
+            tuple(notes),
+            MappingProxyType({}),
+            MappingProxyType({}),
+        )
+
+    field_type = _FIELD_TYPES[_field_type(lens)]
+    if system is not None and system.field_type != field_type:
+        why = (
+            f"the lens has its fields by {field_type.replace('_', ' ')}, the task by "
+            f"{system.field_type.replace('_', ' ')}"
+        )
+        why += (
+            "; use a criteria file with the lens's field type, or change the lens's "
+            "field type"
+        )
+        return SystemReport(
+            "refused",
+            why,
+            (Check("scope", "refused", why),),
+            tuple(notes),
+            MappingProxyType({}),
+            MappingProxyType({}),
+        )
+
+    checks: list[Check] = [
+        Check(
+            "scope",
+            "pass",
+            f"{field_type.replace('_', ' ')} field, EPD, imageFNO or objectNA "
+            f"aperture, object "
+            f"{_distance_text(object_distance(lens))}",
+        )
+    ]
+    if beams is None:
+        beams = _beams(lens)
+    slabs = _glass_slabs(lens)
+
+    if beams.failures:
+        checks.extend(beams.failures)
+    else:
+        checks.append(
+            Check(
+                "trace",
+                "pass",
+                "all traced rays are finite and every traced field (0, 0.7, 1.0) is "
+                "open",
+            )
+        )
+    radii = beams.radii
+    sizes = radii
+    if radii is not None and at_least:
+        sizes = dict(radii)
+        for k, size in at_least.items():
+            if math.isfinite(size) and size > sizes.get(k, 0.0):
+                sizes[k] = size
+    glass_edges: list[GlassEdge] = []
+    glass_checks, rims = _thickness_checks(lens, slabs, sizes, glass_edges)
+    checks.extend(glass_checks)
+    checks.extend(_air_space_checks(lens, sizes))
+    if system is not None:
+        checks.extend(_match_checks(lens, system, slabs))
+
+    warns = list(notes)
+    for frac, share in sorted(beams.vignetted.items()):
+        if share > 0.0:
+            warns.append(
+                f"vignetting: field {frac:.1f} loses {share:.1%} of the pupil rays "
+                "(zero intensity at the image) at the primary wavelength"
+            )
+    if lens.surfaces.stop_index == 1 and _count_elements(lens, slabs) > 1:
+        warns.append(
+            "stop_on_first_surface: the aperture stop is on the first optical surface "
+            "of a "
+            "multi-element system; move it inside the lens or justify it"
+        )
+    warns.extend(rims)
+    if beams.aiming_note is not None:
+        warns.append(beams.aiming_note)
+
+    verdict, why = _verdict(checks)
+    semi = MappingProxyType(dict(sorted((radii or {}).items())))
+    return SystemReport(
+        verdict,
+        why,
+        tuple(checks),
+        tuple(warns),
+        MappingProxyType(dict(beams.vignetted)),
+        semi,
+        tuple(glass_edges),
+    )
+
+
+def largest_semi_diameters(
+    radii: Iterable[Mapping[int, float] | None],
+) -> dict[int, float]:
+    """Merge the semi-diameters of several beams: an element has only one size.
+
+    Args:
+        radii: The semi-diameters per surface, one mapping per position of a
+            zoom: the ``radii`` of its :class:`Beams`, or the ``semi_diameters``
+            of its report.
+
+    Returns:
+        The largest semi-diameter in mm per surface over all of them. A position
+        that is None or empty (not traced, or a failed trace) adds nothing.
+    """
+    sizes: dict[int, float] = {}
+    for own in radii:
+        for surface, size in (own or {}).items():
+            sizes[surface] = max(sizes.get(surface, 0.0), size)
+    return sizes
