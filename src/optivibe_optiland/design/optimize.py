@@ -332,6 +332,58 @@ def _stands_at_start(result: object, start_values: list[float]) -> bool:
         return False
 
 
+def _clamp_round_off(problem: OptimizationProblem, x: object) -> None:
+    """Set each variable that round-off left outside a bound to that bound.
+
+    The optimizer clips its scaled number to the scaled bound, and the way back
+    to the lens loses the last digits. Only a value whose scaled number is within
+    the bound and which reads outside it is written; no band, no "near".
+
+    Args:
+        problem: The problem of the run.
+        x: The optimizer's final scaled vector. Without one, or with one that
+            is no array or has another length than the variables, nothing is
+            done.
+    """
+    if x is None:
+        return
+    try:
+        values = np.ravel(be.to_numpy(x))
+    except TypeError:  # not an array, as from a stand-in for the optimizer
+        return
+    if len(values) != len(problem.variables):
+        return
+    changed = False
+    for variable, number in zip(problem.variables, values, strict=True):
+        if variable.min_val is None and variable.max_val is None:
+            continue
+        if variable.type == "thickness":
+            surface = variable.optic.surfaces[variable.surface_number]
+            now = _scalar(surface.thickness)
+        else:
+            now = _scalar(variable.variable.get_value())
+        low, high = variable.bounds
+        scaled = _scalar(number)
+        if (
+            variable.min_val is not None
+            and scaled >= _scalar(low)
+            and now < _scalar(variable.min_val)
+        ):
+            bound = variable.min_val
+        elif (
+            variable.max_val is not None
+            and scaled <= _scalar(high)
+            and now > _scalar(variable.max_val)
+        ):
+            bound = variable.max_val
+        else:
+            continue
+        variable.variable.update_value(float(bound))
+        changed = True
+    if changed:
+        problem.update_optics()
+
+
 def _read_quality(quality: Callable[[], float] | None) -> float | None:
     """``quality()``, or ``None`` without one or when it raises: a run is never lost."""
     if quality is None:
@@ -877,6 +929,10 @@ def optimize_and_verify(
             and not any(var.type == "index" for var in problem.variables)
             and _stands_at_start(result, start_values)
         )
+        # After a STOP with no step the start was put back, not landed on a bound.
+        if optimizer == "dls" and not unmoved:
+            reading = True
+            _clamp_round_off(problem, getattr(result, "x", None))
         if stood:
             merit_after: float | None = merit_before
         else:

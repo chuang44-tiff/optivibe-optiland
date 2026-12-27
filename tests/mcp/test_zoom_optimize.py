@@ -79,6 +79,7 @@ ANSWER_KEYS = {
     "restored",
     "readback",
     "trail",
+    "merit_now",
 }
 POSITION_KEYS = {
     "index",
@@ -478,7 +479,7 @@ def test_the_positions_are_judged_with_the_sizes_of_all(session, monkeypatch):
 
 
 def test_gaps_that_ended_equal_are_not_kept(session):
-    """Mutations: the text of after_run left out; the gaps compared exactly."""
+    """Mutation: the text of after_run left out."""
     handle = _zoom(session)
     before = _state(session, handle)
     answer = _run(
@@ -487,6 +488,35 @@ def test_gaps_that_ended_equal_are_not_kept(session):
         [{"type": "thickness", "surface": 4, "min": 0.1}],
         operands=[TRACK],
         maxiter=400,
+    )
+    ends = [p["gaps_after"]["4"] for p in answer["positions"]]
+    # one value at every position, on the bound and not under it
+    assert len(set(ends)) == 1 and 0.1 <= ends[0] <= 0.1 + 1e-9, ends
+    assert answer["verdict"] == "fail"
+    assert answer["why"] == (
+        "the result is no zoom: the gap after surface 4 ended equal at every "
+        "position; restored"
+    )
+    assert _state(session, handle) == before
+
+
+def test_gaps_that_ended_a_hair_apart_are_not_kept(session, monkeypatch):
+    """Mutation: the gaps compared exactly."""
+    handle = _zoom(session)
+    before = _state(session, handle)
+
+    def a_hair_apart(problem):
+        views = _views(problem)
+        gap = min(float(view.surfaces[4].thickness) for view in views)
+        for i, view in enumerate(views):
+            view.updater.set_thickness(gap + i * 1e-12, 4)
+
+    _stub(monkeypatch, a_hair_apart)
+    answer = _run(
+        session,
+        handle,
+        [{"type": "thickness", "surface": 4, "min": 0.1}],
+        operands=[TRACK],
     )
     ends = [p["gaps_after"]["4"] for p in answer["positions"]]
     assert len(set(ends)) > 1 and max(ends) - min(ends) <= 1e-9, ends

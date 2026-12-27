@@ -268,6 +268,7 @@ def test_the_result_is_json_strict_and_carries_every_key(session, rough, monkeyp
         "restored",
         "readback",
         "trail",
+        "merit_now",
     }
     assert result["handle"] == rough
     assert result["readback"]["num_surfaces"] == len(session._get(rough).surfaces)
@@ -511,6 +512,8 @@ def test_a_zero_glass_dummy_keeps_its_floor_row(session, cooke, monkeypatch):
 
 
 def test_batching_is_enabled_exactly_once_per_run(session, cooke, monkeypatch):
+    # the count is of the run's problem; merit_now builds its own
+    monkeypatch.setattr("optivibe_optiland.session._merit_now", lambda *args: None)
     calls = []
     real = OptimizationProblem.enable_batching
 

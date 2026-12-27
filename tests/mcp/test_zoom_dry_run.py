@@ -45,6 +45,7 @@ DRY_KEYS = {
     "warnings",
     "readback",
     "positions",
+    "merit_now",
 }
 DRY_POSITION_KEYS = ("index", "name", "efl_before", "merit_before", "gaps_before")
 ZOOM_RUN_FLOORS = (

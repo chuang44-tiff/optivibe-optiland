@@ -313,6 +313,7 @@ def test_dry_run_ready_changes_nothing_and_never_minimizes(
         "floors",
         "warnings",
         "readback",
+        "merit_now",
     }
     assert result["handle"] == cooke
     assert result["ready"] is True

@@ -204,6 +204,10 @@ _CAND_PROMOTED_KEYS = ("forced", "reason")
 # is to clear what stands in the server's own way.
 _STORE_READ_FIX = "move the broken file aside; the other candidate files stay usable"
 
+# merit_now of optimize: what its shares are of, and how many rows it tells
+_MERIT_SHARE_OF = "your rows and the default merit, without floors"
+_MERIT_ROWS = 40
+
 # The optimization tool: the caps and closed sets of its arguments, the floor
 # values, and the weight that makes a floor row outweigh the strongest quality
 # row.
@@ -4694,13 +4698,130 @@ def _position_readings(
         {
             "efl": read(view.paraxial.f2),
             "merit": merit,
+            # as stored, as _StepObserver reads them: a difference of positions
+            # can read a hair under a bound that the gap stands on
             "gaps": {
-                str(s): read(functools.partial(view.surfaces.get_thickness, s))
+                str(s): read(functools.partial(getattr, view.surfaces[s], "thickness"))
                 for s in surfaces
             },
         }
         for view, merit in zip(views, merits, strict=True)
     ]
+
+
+def _merit_now(
+    which: str,
+    stored: Optic,
+    zoom: Zoom | None,
+    ops: list[dict[str, Any]],
+    merit: dict[str, Any] | None,
+    colors: list[tuple[int, float, float, float, str, float]],
+) -> dict[str, Any] | None:
+    """Read what each row of ``optimize`` reads and holds of the merit.
+
+    The rows are read on copies of the lens that stands, in a problem of its own
+    with the given operands and the default merit, without variables and floors.
+
+    Args:
+        which: The word for ``lens``: "start", "kept" or "restored".
+        stored: The lens under the handle; it is not changed.
+        zoom: Its table on a zoom, or None.
+        ops: The operands, as ``_spot_patterns`` returned them.
+        merit: The default merit, as ``_opt_default_merit`` returned it.
+        colors: The lateral color rows of the run's problem, as ``(position, Hx,
+            Hy, wavelength, axis, weight)``.
+
+    Returns:
+        The ``merit_now`` of the answer, or None when the merit cannot be read
+        or is not finite.
+    """
+
+    def short(number: float, digits: int = 6) -> float:
+        # + 0.0 turns -0.0 into 0.0
+        return float(f"{number:.{digits}g}") + 0.0
+
+    try:
+        if zoom is None:
+            views = [copy.deepcopy(stored)]
+        else:
+            views = [position_lens(stored, zoom, i) for i in range(len(zoom.names))]
+        problem = OptimizationProblem(batching=False)
+        places: list[tuple[int, int]] = []
+        for position, view in enumerate(views):
+            for index, op in enumerate(ops):
+                if op["position"] in (None, position):
+                    _add_operand(problem, view, op)
+                    places.append((index, position))
+        if merit is not None:
+            for position, view in enumerate(views):
+                factor = 1.0 if zoom is None else merit["position_weights"][position]
+                problem.add_default_merit(
+                    view,
+                    kind=merit["kind"],
+                    rings=merit["rings"],
+                    arms=merit["arms"],
+                    weight=merit["weight"] * factor,
+                )
+        for position, *row, weight in colors:
+            problem.add_residual_block(
+                LateralColorBlock(views[position], *row, weight=weight)
+            )
+        problem.enable_batching()
+        with np.errstate(over="ignore"):
+            squares = np.ravel(be.to_numpy(problem.residual_vector())) ** 2
+            total = float(np.sum(squares))
+        if not math.isfinite(total):
+            return None
+
+        def share(square: Any) -> float:
+            return short(100.0 * (float(square) / total), 3) if total else 0.0
+
+        # (broken, squared residual, index, position, the row as told)
+        rows: list[tuple[bool, float, int, int, dict[str, Any]]] = []
+        # the operands come first in the residuals, in the order added
+        operands = problem.operands.operands[: len(places)]
+        for (index, position), operand, square in zip(
+            places, operands, squares[: len(places)], strict=True
+        ):
+            op = ops[index]
+            value = None
+            with contextlib.suppress(Exception):
+                value = _maybe_finite(_scalar(operand.value))
+            low, high = op["min"], op["max"]
+            broken = value is None or (
+                (low is not None and value < low) or (high is not None and value > high)
+            )
+            told: dict[str, Any] = {"index": index, "name": op["name"]}
+            if zoom is not None:
+                told["position"] = position
+            told["value"] = None if value is None else short(value)
+            for key in ("target", "min", "max"):
+                if op[key] is not None:
+                    told[key] = op[key] + 0.0
+            told["weight"] = op["weight"]
+            told["share_pct"] = share(square)
+            rows.append((broken, float(square), index, position, told))
+        left_out = 0
+        if len(rows) > _MERIT_ROWS:
+            # the broken ones first, then by their square
+            rows.sort(key=lambda row: (not row[0], -row[1], row[2], row[3]))
+            kept = max(_MERIT_ROWS, sum(row[0] for row in rows))
+            left_out = len(rows) - kept
+            rows = rows[:kept]
+        rows.sort(key=lambda row: (row[2], row[3]))
+        answer: dict[str, Any] = {
+            "lens": which,
+            "share_of": _MERIT_SHARE_OF,
+            "total": short(total),
+            "rows": [row[4] for row in rows],
+        }
+        if merit is not None:
+            answer["default_merit_pct"] = share(np.sum(squares[len(places) :]))
+        if left_out:
+            answer["rows_left_out"] = left_out
+        return answer
+    except Exception:  # noqa: BLE001 - a report only; the run has its own verdict
+        return None
 
 
 def _optimize_answer(
@@ -7953,7 +8074,9 @@ class DesignSession(LensSession):
                 ``surface`` (an index between 1 and N-2), ``coeff`` (the
                 aspheric term number, required for and only for asphere_coeff)
                 and the optional ``min`` and ``max`` bounds of the variable
-                (in 1/mm for reciprocal_radius; they may span 0). On a zoom
+                (in 1/mm for reciprocal_radius; they may span 0); a variable
+                that ends on its bound does not read outside it (1/radius may,
+                by its last digit). On a zoom
                 also the optional ``position``, only on a thickness variable
                 of a gap that moves. The limit of 60 also holds for the
                 variables spread over the positions.
@@ -8068,6 +8191,30 @@ class DesignSession(LensSession):
             the lens kept is the light stage's, so its floors were held lightly:
             see ``floor_violation``, and run optimize again from there to firm
             them (after a STOP only if the person asks).
+
+            Every answer, a dry run's and a zoom's too, has ``merit_now``:
+            what your rows read on the lens under the handle when the call has
+            answered, and what each holds of the merit of your rows and the
+            default merit, without the floors the tool adds; a row counts with
+            the square of its weight (half the weight, a quarter). ``lens``
+            says which lens that is ("start" in a dry run, "kept", or
+            "restored" for the lens from before the call), ``share_of`` what
+            the shares are of, and ``total`` that merit: the run's
+            ``quality_after`` on a kept lens, its ``quality_before`` on a
+            restored one, the start's in a dry run; an ``edge_thickness`` row
+            of yours is read on the stored lens, so with edge floors it can
+            differ from the run's.
+            ``rows`` has one per operand in the order given, ``index`` as in
+            ``operands`` (on a zoom one per operand and ``position`` it stands
+            on), with ``name``, ``value`` (null when it cannot be read),
+            ``target``, ``min`` and ``max`` as given, ``weight`` and
+            ``share_pct``; ``default_merit_pct``, there only with a default
+            merit, is the share of it and its color rows. Of more than 40
+            rows, told are all outside their min or max or without a value, then
+            the largest until 40 are told, and ``rows_left_out`` counts the
+            others.
+            ``merit_now`` is null when that merit cannot be computed. The
+            answer of ramp_aperture and the trail files do not have it.
 
             A dry run: ``handle``, ``ready`` (no gate failed), ``failing_gate``
             (the first failing gate's name or null), ``gates`` (the ordered
@@ -8239,6 +8386,14 @@ class DesignSession(LensSession):
                         *dry_stop_warns,
                     ],
                     "readback": dry_readback,
+                    "merit_now": _merit_now(
+                        "start",
+                        original,
+                        None,
+                        ops,
+                        merit,
+                        [(0, *row) for row in build.color_rows],
+                    ),
                 }
             _check_start(problem)
             moved = _starts_outside_bounds(problem)
@@ -8398,6 +8553,16 @@ class DesignSession(LensSession):
                     notes=notes,
                 )
                 warns.extend(said)
+            # nobody reads it in the steps of a ramp
+            if self._watch_ramp is None:
+                answer["merit_now"] = _merit_now(
+                    "kept" if outcome.verdict == "pass" else "restored",
+                    stored,
+                    None,
+                    ops,
+                    merit,
+                    [(0, *row) for row in build.color_rows],
+                )
             return answer
 
     def _build_optimize(
@@ -8955,6 +9120,18 @@ class DesignSession(LensSession):
                     _color_rows(
                         problem, view, {**merit, "weight": merit["weight"] * share}
                     )
+        colors = [
+            (
+                next(i for i, view in enumerate(views) if view is b.optic),
+                b.Hx,
+                b.Hy,
+                b.wavelength,
+                b.axis,
+                b.weight,
+            )
+            for b in problem.residual_blocks
+            if isinstance(b, LateralColorBlock)
+        ]
         applied: dict[str, float] | None = None
         groups: list[_FloorRows] = []
         added: list[Any] = []
@@ -9021,6 +9198,7 @@ class DesignSession(LensSession):
                         zip(zoom.names, readings, strict=True)
                     )
                 ],
+                "merit_now": _merit_now("start", original, zoom, ops, merit, colors),
             }
         _check_start(problem)
         moved = _starts_outside_bounds(problem)
@@ -9158,6 +9336,14 @@ class DesignSession(LensSession):
                 zoom=table,
             )
             warns.extend(said)
+        answer["merit_now"] = _merit_now(
+            "kept" if kept else "restored",
+            stored,
+            table if kept else zoom,
+            ops,
+            merit,
+            colors,
+        )
         return answer
 
     def ramp_aperture(

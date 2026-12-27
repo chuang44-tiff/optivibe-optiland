@@ -190,6 +190,15 @@ to 3; `optimize` refuses more, except for rows in very small units such as
 up (weight x error)^2: 3 pulls 9 times as hard as 1, 50 pulls 2500 times and leaves the
 image no room.
 
+Every answer of `optimize`, a dry run too, has `merit_now`: what each of your rows reads
+on the lens as it now stands, and its share of the merit. Read it after every run and
+before you change a weight. The share alone does not say whether a weight is right: a row
+can miss by much and hold most of the merit because its weight is too low. When a row
+still misses after a kept run that came to rest, raise its weight within the limits above,
+or lower what outweighs it, and run again. If its value then hardly moves, weight is not
+the cause: see whether a floor or a bound holds it, and change the variables, their
+bounds, a glass or the form.
+
 On six sample lenses `f2` at 1 held the focal length within 0.3 % beside a spot and a
 wavefront merit, and heavier weights mostly gave the poorer image. A lens whose image
 gains from another focal length can still drift by some percent beside a wavefront merit,

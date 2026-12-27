@@ -379,6 +379,8 @@ def test_one_bad_row_is_left_out_by_itself(monkeypatch, bad):
 def test_the_rows_are_there_for_the_dry_run_and_the_batch_plan(
     session, cooke, monkeypatch
 ):
+    # the count is of the run's problem; merit_now builds its own
+    monkeypatch.setattr(ses, "_merit_now", lambda *args: None)
     batched = []
     real = OptimizationProblem.enable_batching
 
@@ -450,6 +452,8 @@ def test_the_floor_rows_weigh_as_without_the_color_rows(session, cooke, monkeypa
 
 
 def test_the_rows_do_not_count_toward_the_operand_limit(session, cooke, monkeypatch):
+    # the count is of the run's problem; merit_now builds its own
+    monkeypatch.setattr(ses, "_merit_now", lambda *args: None)
     batched = []
     real = OptimizationProblem.enable_batching
 
@@ -547,6 +551,8 @@ def test_the_window_is_not_sent_our_rows(tmp_path):
 
 
 def test_each_step_of_a_ramp_has_its_own_f_number(session, cooke, monkeypatch):
+    # the count is of the run's problem; merit_now builds its own
+    monkeypatch.setattr(ses, "_merit_now", lambda *args: None)
     seen = []
     real = OptimizationProblem.enable_batching
 
@@ -874,6 +880,8 @@ def _epd_zoom(session):
 
 def _spy_batching(monkeypatch):
     """Each problem as it is batched, with the F-number of each of its color rows."""
+    # the count is of the run's problem; merit_now builds its own
+    monkeypatch.setattr(ses, "_merit_now", lambda *args: None)
     seen = []
     real = OptimizationProblem.enable_batching
 

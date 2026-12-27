@@ -463,6 +463,8 @@ def _built(monkeypatch) -> list[dict]:
 )
 def test_a_row_without_a_pattern_is_filled(session, monkeypatch, given, used, pattern):
     """Mutations: not filled; filled without the floor of 12; 12 for every row."""
+    # the count is of the run's problem; merit_now builds its own
+    monkeypatch.setattr(ses, "_merit_now", lambda *args: None)
     built = _built(monkeypatch)
     rows = [_rays(given, **pattern)]
     before = [dict(row) for row in rows]
@@ -553,6 +555,8 @@ def test_a_zoom_says_it_once(session, monkeypatch, numpy_entry):
 
 def test_a_ramp_says_it_once_and_fills_every_step(session, monkeypatch):
     """Mutations: not handed on from the dry run; said by each step too."""
+    # the count is of the run's problem; merit_now builds its own
+    monkeypatch.setattr(ses, "_merit_now", lambda *args: None)
     built = _built(monkeypatch)
     result = _ramp(session, 12.0)
     assert [step["outcome"] for step in result["steps"]] == ["accepted"] * 2
