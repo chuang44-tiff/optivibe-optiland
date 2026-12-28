@@ -36,7 +36,7 @@ from optiland.materials.warnings import OptilandMaterialWarning  # noqa: E402
 from optiland.samples.objectives import CookeTriplet  # noqa: E402
 
 from optivibe_optiland import session as session_module  # noqa: E402
-from optivibe_optiland.session import DesignSession  # noqa: E402
+from optivibe_optiland.session import _AIMING_ON, DesignSession  # noqa: E402
 
 pytestmark = pytest.mark.usefixtures("numpy_entry")
 
@@ -56,11 +56,17 @@ def session(tmp_path):
     made.close()
 
 
+def _rest(warns: list[str]) -> list[str]:
+    """The warnings after the one for the aiming load_lens turns on, a .zmx
+    carrying none."""
+    assert warns[0] == _AIMING_ON
+    return warns[1:]
+
+
 def _aim_text(mode: str) -> str:
     return (
         "ray_aiming: the zemax file does not carry this lens's ray aiming "
-        f'("{mode}"); loaded back, it is traced with "paraxial". Set it again with '
-        "set_system, or keep a .json copy."
+        f'("{mode}").'
     )
 
 
@@ -112,17 +118,17 @@ def _file(tmp_path, name: str) -> str:
 def test_replaced_glasses_are_returned_in_surface_order(session, tmp_path):
     texts = _replaced_glasses(session, tmp_path)
     result = session.load_lens(path="b.zmx")
-    assert result["warnings"] == texts
+    assert _rest(result["warnings"]) == texts
     json.dumps(result, allow_nan=False)
 
 
 @pytest.mark.parametrize("action", ["default", "ignore", "error"])
 def test_every_load_returns_them_whatever_the_callers_filter(session, tmp_path, action):
     texts = _replaced_glasses(session, tmp_path)
-    assert session.load_lens(path="b.zmx")["warnings"] == texts
+    assert _rest(session.load_lens(path="b.zmx")["warnings"]) == texts
     with warnings.catch_warnings():
         warnings.simplefilter(action)
-        assert session.load_lens(path="b.zmx")["warnings"] == texts
+        assert _rest(session.load_lens(path="b.zmx")["warnings"]) == texts
 
 
 def test_a_repeated_text_is_given_once_at_its_first_place(
@@ -131,7 +137,7 @@ def test_a_repeated_text_is_given_once_at_its_first_place(
     said = [(UserWarning, text) for text in ("A", "A", "B", "A")]
     _fake_zmx_loader(monkeypatch, said)
     result = session.load_lens(path=_file(tmp_path, "a.zmx"))
-    assert result["warnings"] == ["A", "B"]
+    assert _rest(result["warnings"]) == ["A", "B"]
 
 
 def test_optilands_texts_come_before_the_loose_glass_ones(
@@ -145,7 +151,7 @@ def test_optilands_texts_come_before_the_loose_glass_ones(
         return lens
 
     _fake_zmx_loader(monkeypatch, [(UserWarning, "said")], lens=loose_lens)
-    warns = session.load_lens(path=_file(tmp_path, "a.zmx"))["warnings"]
+    warns = _rest(session.load_lens(path=_file(tmp_path, "a.zmx"))["warnings"])
     assert len(warns) == 2
     assert warns[0] == "said"
     assert warns[1].startswith('loose_glass: surface 1: "n-bk"')
@@ -170,20 +176,20 @@ def test_only_user_warnings_are_returned(session, tmp_path, monkeypatch):
     said += [(UserWarning, "user"), (OptilandMaterialWarning, "material")]
     _fake_zmx_loader(monkeypatch, said)
     result = session.load_lens(path=_file(tmp_path, "a.zmx"))
-    assert result["warnings"] == ["user", "material"]
+    assert _rest(result["warnings"]) == ["user", "material"]
 
 
 def test_no_text_is_cut_or_capped(session, tmp_path, monkeypatch):
     texts = ["x" * 500, *(f"text {i}" for i in range(44))]
     _fake_zmx_loader(monkeypatch, [(UserWarning, text) for text in texts])
     result = session.load_lens(path=_file(tmp_path, "a.zmx"))
-    assert result["warnings"] == texts
+    assert _rest(result["warnings"]) == texts
 
 
 def test_an_upper_case_suffix_records(session, tmp_path, monkeypatch):
     _fake_zmx_loader(monkeypatch, [(UserWarning, "said")])
     result = session.load_lens(path=_file(tmp_path, "A.ZMX"))
-    assert result["warnings"] == ["said"]
+    assert _rest(result["warnings"]) == ["said"]
 
 
 def test_another_file_type_keeps_its_warnings_where_they_were(
@@ -197,7 +203,7 @@ def test_another_file_type_keeps_its_warnings_where_they_were(
     path = _file(tmp_path, "a.json")
     with pytest.warns(UserWarning, match="from json"):
         result = session.load_lens(path=path)
-    assert result["warnings"] == []
+    assert _rest(result["warnings"]) == []
 
 
 @pytest.mark.parametrize("fail", [None, RuntimeError("boom")])
@@ -261,9 +267,9 @@ def _check_resolved_suffix_decides(session, monkeypatch) -> None:
 
     monkeypatch.setattr(optiland_handler, "load_obj_from_json", load)
     _fake_zmx_loader(monkeypatch, [(UserWarning, "from zmx")])
-    assert session.load_lens(path="current")["warnings"] == ["from zmx"]
+    assert _rest(session.load_lens(path="current")["warnings"]) == ["from zmx"]
     with pytest.warns(UserWarning, match="from json"):
-        assert session.load_lens(path="alias.zmx")["warnings"] == []
+        assert _rest(session.load_lens(path="alias.zmx")["warnings"]) == []
 
 
 def test_the_resolved_file_decides_through_links(session, tmp_path, monkeypatch):
@@ -301,8 +307,8 @@ def test_saving_zmx_says_the_ray_aiming_is_lost(session, suffix, mode):
     assert result["warnings"][0] == _aim_text(mode)
     json.dumps(result, allow_nan=False)
     # When this fails, the file carries the ray aiming: drop the warning.
-    back = session.load_lens(path=f"out{suffix}")["handle"]
-    assert session._lenses[back].ray_tracer.ray_aiming_config["mode"] == "paraxial"
+    back = session.load_lens(path=f"out{suffix}")
+    assert back["warnings"][0] == _AIMING_ON  # it came with paraxial aiming
 
 
 @pytest.mark.parametrize(
@@ -348,7 +354,10 @@ def test_the_ray_aiming_is_read_before_the_file_is_written(session, monkeypatch)
 @pytest.mark.parametrize("name", samples.__all__)
 def test_every_sample_loads_without_a_warning(session, name):
     result = session.load_lens(sample=name)
-    assert result["warnings"] == []
+    if session._get(result["handle"]).obj_space_telecentric:
+        assert result["warnings"] == []
+    else:
+        assert result["warnings"] == [_AIMING_ON]
 
 
 def test_the_descriptions_name_their_case():
@@ -395,7 +404,7 @@ def test_a_dropped_warning_is_not_raised_under_an_error_filter(
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         result = session.load_lens(path=path)
-    assert result["warnings"] == ["user"]
+    assert _rest(result["warnings"]) == ["user"]
 
 
 def test_a_dropped_warning_is_not_raised_again_to_the_caller(
@@ -425,7 +434,7 @@ def test_seq_and_len_loads_record_nothing(
     path = _file(tmp_path, name)
     with pytest.warns(UserWarning, match="from the reader"):
         result = session.load_lens(path=path)
-    assert result["warnings"] == []
+    assert _rest(result["warnings"]) == []
 
 
 def test_a_writer_text_like_the_ray_aiming_one_is_kept_beside_it(
@@ -542,7 +551,7 @@ def test_the_agf_files_of_the_variable_give_the_glasses(session, tmp_path, monke
     surfaces = _glass_file(session, tmp_path)
     _agf_folder(tmp_path, monkeypatch, "MISC.agf", ["S-ONE", "S-TWO"])
     result = session.load_lens(path="b.zmx")
-    assert result["warnings"] == []
+    assert _rest(result["warnings"]) == []
     lens = session._lenses[result["handle"]]
     for name, (a, b) in _AGF_GLASSES.items():
         for surface in surfaces[name]:
@@ -577,7 +586,7 @@ def test_nd_and_vd_written_into_a_copy_load_it(session, tmp_path):
         tmp_path,
         [(name, values.get(name, old)) for name, old in _GLASSES],
     )
-    warns = session.load_lens(path="b.zmx")["warnings"]
+    warns = _rest(session.load_lens(path="b.zmx")["warnings"])
     expected = sorted((surface, name) for name in values for surface in surfaces[name])
     assert warns == [
         f"Surface {surface}: glass {name} is not in the GCAT catalogs "

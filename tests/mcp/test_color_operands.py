@@ -216,6 +216,7 @@ def test_a_chief_ray_that_misses_is_nan_and_the_start_is_refused(session):
     handle, lens = _load(session, "CookeTriplet")
     session.set_surface(handle, 1, radius=2.0)
     lens = session._get(handle)
+    lens.ray_tracer.set_aiming("paraxial")  # real aiming steers the chief ray in
     wavelength = _outer(lens)[0]
     assert math.isnan(_lateral(lens, 0.0, 1.0, wavelength))
     before = _shape(lens)
@@ -285,7 +286,9 @@ def test_an_all_color_wavefront_row(session):
 
 def test_an_all_color_wavefront_row_takes_6_rings_by_default(session):
     handle, lens = _load(session, "DoubleGauss")
-    # a clipping surface: here the number of rings shows in the second digit
+    # a clipping surface: here the number of rings shows in the second digit;
+    # with real aiming it loses the chief ray
+    lens.ray_tracer.set_aiming("paraxial")
     lens.surfaces[1].aperture = RadialAperture(r_max=14.0)
     value = rms_wfe_polychromatic(lens, 0.0, 1.0, rings=6)
     assert abs(value - rms_wfe_polychromatic(lens, 0.0, 1.0, rings=12)) > 1e-3

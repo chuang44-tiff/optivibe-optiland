@@ -438,9 +438,9 @@ def _aiming_text(before, after):
     return (
         f"ray_aiming: {{name}} is {before:.3g}, but {after:.3g} "
         f"({100.0 * (after - before) / before:+.0f} %) with rays aimed at the real "
-        "stop instead of the paraxial pupil (the default). Every other ray-traced "
+        "stop instead of the paraxial pupil. Every other ray-traced "
         "{kind} of this lens uses the same rays. To measure with the real stop, call "
-        'set_system with only handle and ray_aiming "iterative". Tell the user.'
+        'set_system with only handle and ray_aiming "robust". Tell the user.'
     )
 
 

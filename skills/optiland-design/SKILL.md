@@ -188,9 +188,6 @@ For a near object `system` also has both `"object_distance_mm": 500.0` (from the
    `grade(handle, criteria_path)` verifies it against the brief's system and grades
    every row. Read the rows, not the merit. A folded lens gets no image numbers and no
    tolerancing: unfold it (leave out the plane fold mirrors, keep the path lengths) to judge it.
-   Before tolerancing a fast or wide lens, aim its rays at the real stop (`set_system` with
-   only `handle` and `ray_aiming` "iterative"): with the default aiming the pupil does not
-   follow the decenters and tilts of a trial.
    On a zoom a threshold or max_change holds at every position of its row, and compensator
    "none" keeps the image plane where the design has it.
    For a tolerance budget, give the tolerancing tools a `table` (type to size), so that no
@@ -283,11 +280,7 @@ pattern of 1024 rays; with `"wavelength": "all"` their `rms_spot_size` is `rms_s
 (there in mm) with the lens's own color weights. Their `num_rays` is for
 `rms_wavefront` only.
 
-Before judging spots, wavefronts or MTF of a fast or wide lens, aim its rays at the real
-stop (`set_system` with only `handle` and `ray_aiming` "iterative"): the default
-"paraxial" aiming need not fill the stop, and `evaluate` and `grade` say so in a
-`ray_aiming` warning, for a spot, a wavefront, the spot behind an MTF or
-`working_fno`.
+Leave real ray aiming on.
 
 - `comparator`: `"ge"`, `"le"` or `"within"` (threshold an ordered `(lo, hi)` pair).
 - `klass`: `"required"` decides the verdict, `"target"` is reported, `"not_graded"`

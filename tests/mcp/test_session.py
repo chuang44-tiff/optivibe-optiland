@@ -433,7 +433,7 @@ def test_set_system_that_changes_nothing_is_refused(handle, session):
     session.set_system(handle, **SYSTEM)
     with pytest.raises(ValueError, match=r"^\[no_effect\]"):
         session.set_system(handle, **SYSTEM)
-    session.set_system(handle, **SYSTEM, ray_aiming="robust")
+    session.set_system(handle, **SYSTEM, ray_aiming="iterative")
 
 
 def test_design_server_has_instructions_and_default_does_not(tmp_path):

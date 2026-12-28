@@ -70,7 +70,9 @@ def _lens(*materials, object_material=None, image_material=None) -> Optic:
 
 
 def _loose_lens() -> Optic:
-    return _lens("n-bk", "air", "n-bk", "air", "SF", "air")
+    lens = _lens("n-bk", "air", "n-bk", "air", "SF", "air")
+    lens.ray_tracer.set_aiming("robust")  # a file with it gets no aiming warning
+    return lens
 
 
 @pytest.fixture
@@ -263,7 +265,9 @@ def test_a_lookup_that_fails_otherwise_drops_only_its_own_surface(monkeypatch):
 
 
 def test_a_failing_lookup_does_not_fail_the_load(session, monkeypatch):
-    handle = session._store(_lens("SF"))["handle"]
+    lens = _lens("SF")
+    lens.ray_tracer.set_aiming("robust")  # no aiming warning on load
+    handle = session._store(lens)["handle"]
     session.save_lens(handle, "sf.json")
     original = Material.__init__
     tried = []
@@ -283,7 +287,10 @@ def test_a_failing_lookup_does_not_fail_the_load(session, monkeypatch):
 
 
 def test_a_clean_lens_has_an_empty_warning_list(tmp_path, session):
-    assert session.load_lens(sample="CookeTriplet")["warnings"] == []
+    # the sample comes with paraxial aiming, which load_lens says
+    assert session.load_lens(sample="CookeTriplet")["warnings"] == [
+        session_module._AIMING_ON
+    ]
     _, result = _pull(tmp_path, CookeTriplet())
     assert result["warnings"] == []
 
@@ -291,9 +298,17 @@ def test_a_clean_lens_has_an_empty_warning_list(tmp_path, session):
 # -- polychromatic MTF --------------------------------------------------------
 
 UNRELIABLE = "this tangential MTF is unreliable and can read far too high"
-# DoubleGauss lateral color in um, at these field fractions: 5.09 (0.5), 5.68
-# (0.7), 3.02 (1.0). At 100 lp/mm that is over 0.5 line period at 0.5 and 0.7.
+# DoubleGauss lateral color in um with real aiming, at these field fractions:
+# 5.18 (0.5), 5.92 (0.7), 3.66 (1.0). At 100 lp/mm that is over 0.5 line period
+# at 0.5 and 0.7.
 NU = 100.0
+
+
+def _gauss() -> Optic:
+    """A DoubleGauss aimed as load_lens gives it."""
+    lens = DoubleGauss()
+    lens.ray_tracer.set_aiming("robust")
+    return lens
 
 
 def _spread_mm(lens: Optic, hy: float, wavelengths) -> float:
@@ -336,7 +351,7 @@ def _wavelengths(lens: Optic) -> list[float]:
 
 @pytest.mark.parametrize("periods, noted", [(0.499, False), (0.501, True)])
 def test_the_note_starts_above_half_a_line_period(periods, noted):
-    lens = DoubleGauss()
+    lens = _gauss()
     nu = periods / _spread_mm(lens, 1.0, _wavelengths(lens))
     m = _mtf(lens, 1.0, nu)
     assert m.value is not None
@@ -351,7 +366,7 @@ def test_the_note_starts_above_half_a_line_period(periods, noted):
 def test_evaluate_says_lateral_color_in_the_basis(session):
     handle = session.load_lens(sample="DoubleGauss")["handle"]
     row = session.evaluate(handle, ["mtf_poly"], [0.7], [NU])["rows"][0]
-    lens = DoubleGauss()
+    lens = _gauss()
     assert row["basis"].endswith(_note(lens, 0.7, NU, _wavelengths(lens)))
 
 
@@ -488,7 +503,7 @@ def test_grade_does_not_list_the_worst_field_a_second_time(
     session, tmp_path, monkeypatch
 ):
     row = _grade(session, tmp_path, monkeypatch, (0.0, 0.7, 1.0), 0.7)
-    lens = DoubleGauss()
+    lens = _gauss()
     assert row["basis"].endswith(_note(lens, 0.7, NU, _extremes(lens)))
     assert "unreliable MTF at field" not in row["basis"]
 
@@ -497,7 +512,7 @@ def test_grade_lists_the_others_after_the_worst_fields_own_note(
     session, tmp_path, monkeypatch
 ):
     row = _grade(session, tmp_path, monkeypatch, (0.0, 0.5, 0.7, 1.0), 0.7)
-    lens = DoubleGauss()
+    lens = _gauss()
     assert row["basis"].endswith(
         _note(lens, 0.7, NU, _extremes(lens))
         + "; unreliable MTF at field 0.5: lateral color over 0.5 line period"
@@ -512,8 +527,8 @@ UNRELIABLE_FIX = (
 NOTICE = "; MTF not graded, unreliable (lateral color): "
 
 
-def _reason(hy: float, nu: float, fraction: float | None = None) -> str:
-    lens = DoubleGauss()
+def _reason(hy: float, nu: float, fraction: float | None = None, lens=None) -> str:
+    lens = _gauss() if lens is None else lens
     span = _spread_mm(lens, hy, _wavelengths(lens))
     end = "" if fraction is None else f" at fraction {fraction:g}"
     return (
@@ -588,9 +603,10 @@ def _write_rows(tmp_path, rows, grid=(0.0, 0.7, 1.0)) -> str:
     return "criteria.json"
 
 
-def _graded(session, tmp_path, rows, grid=(0.0, 0.7, 1.0)) -> dict:
+def _graded(session, tmp_path, rows, grid=(0.0, 0.7, 1.0), aiming="robust") -> dict:
     path = _write_rows(tmp_path, rows, grid)
     handle = session.load_lens(sample="DoubleGauss")["handle"]
+    session._get(handle).ray_tracer.set_aiming(aiming)
     result = session.grade(handle, path)
     assert result["system"]["verdict"] == "pass", result["why"]
     return result
@@ -599,9 +615,10 @@ def _graded(session, tmp_path, rows, grid=(0.0, 0.7, 1.0)) -> dict:
 def test_an_unreliable_row_that_would_pass_is_refused_with_its_value(
     session, tmp_path
 ):
-    result = _graded(session, tmp_path, [_mtf_row()])
+    # the value is compared bit for bit, so without a solved aim
+    result = _graded(session, tmp_path, [_mtf_row()], aiming="paraxial")
     row = result["rows"][0]
-    reason = _reason(0.7, NU)
+    reason = _reason(0.7, NU, lens=DoubleGauss())
     assert row["verdict"] == "refused"
     assert row["why"] == f"not graded: {reason}"
     assert row["code"] == "metric_refused"
@@ -691,7 +708,7 @@ def test_a_failing_row_wins_and_the_notice_stays(session, tmp_path):
 def test_a_row_is_refused_above_half_a_line_period(
     session, tmp_path, periods, verdict
 ):
-    lens = DoubleGauss()
+    lens = _gauss()
     nu = periods / _spread_mm(lens, 1.0, _wavelengths(lens))
     result = _graded(session, tmp_path, [_mtf_row(fraction=1.0, nu=nu)])
     assert result["rows"][0]["verdict"] == verdict

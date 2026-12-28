@@ -38,7 +38,11 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import optiland.backend as be
 from optiland import fileio, operand_registry, samples
-from optiland.fileio import save_obj_to_json, save_optiland_file
+from optiland.fileio import (
+    load_optiland_file,
+    save_obj_to_json,
+    save_optiland_file,
+)
 from optiland.fileio.optiland_handler import OptilandEncoder
 from optiland.geometries import EvenAsphere, Plane, StandardGeometry
 from optiland.materials import (
@@ -82,6 +86,7 @@ from optivibe_optiland.design.optimize import (
     LateralColorBlock,
     OptimizeOutcome,
     _stop_frozen,
+    merit_no_worse,
     optimize_and_verify,
 )
 from optivibe_optiland.design.zoom import (
@@ -96,6 +101,7 @@ from optivibe_optiland.design.zoom import (
     zoom_table,
 )
 from optivibe_optiland.design.zoom import refresh_paraxial as _update_paraxial
+from optivibe_optiland.multiconfig import ConfigurationTable
 from optivibe_optiland.refusals import Refusal, refuse
 from optivibe_optiland.watch import WatchLink
 
@@ -662,6 +668,31 @@ def _x_field_warnings(lens: Optic) -> list[str]:
         "x_fields: this lens had fields with an x value, and set_system gives y "
         f"fields only, so they are gone (x was {listed}). Tell the user."
     ]
+
+
+_AIMING_ON = (
+    'ray_aiming: this lens came with paraxial aiming; real aiming ("robust") is now '
+    'on, so its numbers can differ. set_system with ray_aiming "paraxial" goes back.'
+)
+
+
+def _real_aiming(lens: Optic) -> list[str]:
+    """Put real ray aiming on a loaded lens that came with paraxial aiming.
+
+    A lens telecentric in object space keeps its own: the tools refuse it.
+
+    Args:
+        lens: The lens just loaded; changed in place.
+
+    Returns:
+        The warning that says so, or nothing when the lens keeps its aiming.
+    """
+    if lens.obj_space_telecentric:
+        return []
+    if lens.ray_tracer.ray_aiming_config["mode"] != "paraxial":
+        return []
+    lens.ray_tracer.set_aiming("robust")
+    return [_AIMING_ON]
 
 
 def _check_ray_aiming(ray_aiming: str) -> None:
@@ -2319,8 +2350,8 @@ def _links_fixed(texts: list[str], where: str, kept: str) -> str:
 
     Args:
         texts: One text per link.
-        where: Where the lens came from, "the file", "the window" or "the
-            sample".
+        where: Where the lens came from, "the file", "the first position of
+            the file", "the window" or "the sample".
         kept: The sentence that says where the links still are.
     """
     listed = "; ".join(texts[:8])
@@ -2444,6 +2475,135 @@ def _zoom_file_data(file: Path) -> Any:
     except (OSError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) and "configurations" in data else None
+
+
+class _NotTaken(Exception):
+    """Why the window's table of positions is not taken; the message says it."""
+
+
+def _window_zoom(
+    file: Path,
+) -> tuple[tuple[Optic, Zoom, list[str], list[str]] | None, list[str]]:
+    """Read the table of positions a .json file carries in its ``gui`` part.
+
+    Args:
+        file: A ``.json`` file inside the root. It is only read.
+
+    Returns:
+        The zoom when the table is taken, as :func:`_table_zoom` returns it, else
+        None; and the ``zoom_not_taken`` warning of a table that is not taken.
+        A file without a table gives None and no warning.
+    """
+    try:
+        gui = json.loads(file.read_text(encoding="utf-8"))["gui"]
+    except (OSError, ValueError, RecursionError, KeyError, TypeError):
+        return None, []
+    if not isinstance(gui, dict):
+        return None, []
+    theirs, ours = (
+        section
+        if isinstance(section, dict) and any(key != "schema" for key in section)
+        else None
+        for section in (gui.get("configurations"), gui.get("multi_configuration"))
+    )
+    if theirs is not None:
+        listed = theirs.get("configurations")
+        reason = "it is Optiland's own table, which this server does not read"
+    elif ours is not None:
+        listed = ours.get("names")
+        try:
+            return _table_zoom(file, ours), []
+        except _NotTaken as exc:
+            reason = str(exc).split(" Fix: ")[0][:200]
+        except Exception:  # noqa: BLE001 - whatever else is wrong with the table
+            reason = "it cannot be read"
+    else:
+        return None, []
+    count = f"{len(listed)} " if isinstance(listed, list) and len(listed) > 1 else ""
+    return None, [
+        f"zoom_not_taken: the file holds a table of {count}positions, and only the "
+        f"lens it stands at was loaded ({reason}). Saving over the file loses the "
+        "other positions. Tell the user."
+    ]
+
+
+def _table_zoom(
+    file: Path, section: dict[str, Any]
+) -> tuple[Optic, Zoom, list[str], list[str]]:
+    """Make the zoom of the window's table of positions, or say why not.
+
+    Args:
+        file: The file of the table.
+        section: Its ``gui.multi_configuration``.
+
+    Returns:
+        The lens of the first position, the table, the warnings of set_zoom, and
+        one text per link taken off the lens.
+
+    Raises:
+        _NotTaken: With the reason, when a check fails; any other error means
+            that the table cannot be read.
+    """
+    schema, fits = section.get("schema"), section.get("fits")
+    if type(schema) is int and schema > 1:
+        raise _NotTaken("it comes from a newer version")
+    if type(schema) is not int or schema != 1:
+        raise _NotTaken("it cannot be read")
+    if fits is False:
+        raise _NotTaken("the surfaces were changed after it was made")
+    if fits is not True:
+        raise _NotTaken("it cannot be read")
+    values = section["names"], section["surfaces"], section["gaps"]
+    try:
+        table = ConfigurationTable(*values)
+    except ValueError as exc:
+        raise _NotTaken(str(exc)) from exc
+    active = section.get("active")
+    if type(active) is not int or not 0 <= active < len(table.names):
+        raise _NotTaken("it cannot be read")
+    lens = load_optiland_file(str(file))
+    if table.surfaces[-1] > len(lens.surfaces) - 2:
+        raise _NotTaken("every surface must lie between object and image")
+    rows = [dict(zip(table.surfaces, row, strict=True)) for row in table.gaps]
+
+    def off(view: Optic, row: dict[int, float]) -> list[int]:
+        return [
+            surface
+            for surface, gap in row.items()
+            if not abs(_scalar(view.surfaces[surface].thickness) - gap)
+            <= _EQUAL_GAP_TOL
+        ]
+
+    if off(lens, rows[active]):
+        raise _NotTaken("its gaps are not those of the lens")
+    texts: list[str] = []
+    if links.has_links(lens.to_dict()):
+        # A link may move a gap of the table at one position only, and a height
+        # solve shows its gap only once it is off: every row is tried.
+        bare = []
+        for position, row in enumerate(rows):
+            view = copy.deepcopy(lens)
+            try:
+                apply_gaps(view, row, [])
+            except ZoomGapError as exc:
+                raise _NotTaken(str(exc)) from exc
+            view, said = links.lens_without_links(view.to_dict())
+            if wrong := off(view, row):
+                raise _NotTaken(
+                    f"the gap after surface {wrong[0]} does not hold at position "
+                    f"{position}"
+                )
+            bare.append((view, said))
+        lens, texts = bare[0]
+    positions = [
+        {"name": name, "gaps": {str(surface): gap for surface, gap in row.items()}}
+        for name, row in zip(table.names, rows, strict=True)
+    ]
+    try:
+        lens, zoom, _, warns = _make_zoom(lens, positions)
+    except ValueError as exc:
+        raise _NotTaken(str(exc)) from exc
+    return lens, zoom, warns, texts
 
 
 def _opt_variables(
@@ -3954,7 +4114,9 @@ def _edge_at_traced_size(
 
 
 def _floor_result_warnings(
-    groups: list[_FloorRows], shortfalls: list[float] | None = None
+    groups: list[_FloorRows],
+    shortfalls: list[float] | None = None,
+    restored: bool = False,
 ) -> list[str]:
     """Judge every floor row, kept or dropped, on the lens a run left.
 
@@ -3971,6 +4133,9 @@ def _floor_result_warnings(
         shortfalls: When given, gets one number for every warning of a row some
             variable can move: the share of its floor by which the value is
             under it, or infinity when the row cannot be judged.
+        restored: Whether the lens judged is the one from before the call; a
+            row some variable can move then ends with "this is the lens from
+            before the call".
 
     Returns:
         The ``floor_violation`` and ``floor_check_failed`` warnings, in row
@@ -4023,6 +4188,8 @@ def _floor_result_warnings(
                 ending = (
                     "; the gap has no thickness variable, so nothing held this floor"
                 )
+            elif free and restored:
+                ending = "; this is the lens from before the call"
             elif free:
                 ending = "; run optimize again from here, or change the floor"
             else:
@@ -4824,24 +4991,38 @@ def _merit_now(
         return None
 
 
+_STOP_FILLED = "with the real stop filled, some rays do not get through this lens"
+
+
 def _optimize_answer(
     handle: str,
     outcome: OptimizeOutcome,
     floors: dict[str, float] | None,
     warns: list[str],
     readback: dict[str, Any],
+    aiming: str,
 ) -> dict[str, Any]:
-    """Return the answer of a real run of ``optimize``."""
+    """Return the answer of a real run of ``optimize``.
+
+    ``aiming`` is the ray aiming mode of the lens: with real aiming, ``why`` of
+    a run thrown away for rays that do not get through says so.
+    """
+    why = outcome.why
+    lost = {"trace_error", "trace_nonfinite"}
+    if aiming != "paraxial" and lost.intersection(outcome.failed_checks):
+        # before the end of ``why``; a position name may hold "; restore" itself
+        if why.endswith("; restored"):
+            cut = why.rfind("; restored")
+        else:
+            cut = why.rfind("; restore incomplete: ")
+        cut = len(why) if cut < 0 else cut
+        why = f"{why[:cut]}; {_STOP_FILLED}{why[cut:]}"
     merit_before = _maybe_finite(outcome.merit_before)
     merit_after = _maybe_finite(outcome.merit_after)
     return {
         "handle": handle,
         "verdict": outcome.verdict,
-        "why": (
-            f"no step was accepted; {outcome.why}"
-            if _made_no_step(outcome)
-            else outcome.why
-        ),
+        "why": f"no step was accepted; {why}" if _made_no_step(outcome) else why,
         "merit_before": merit_before,
         "merit_after": merit_after,
         "quality_before": _maybe_finite(outcome.quality_before),
@@ -5281,11 +5462,11 @@ def _stands(
         lens: The same of the lens of a stage.
 
     Returns:
-        ``"image"`` when its image is no worse, ``"floors"`` when only its floors
-        are better, or None when it does not stand.
+        ``"image"`` when its image is no worse beyond rounding, ``"floors"`` when
+        only its floors are better, or None when it does not stand.
     """
     (before, short_before), (after, short_after) = start, lens
-    if before is not None and after is not None and after <= before:
+    if before is not None and after is not None and merit_no_worse(before, after):
         return "image"
     if (
         math.isfinite(short_after)
@@ -5448,6 +5629,9 @@ def _choose(
             chosen is None and stop_reason == "cancelled" and not iterations
         ),
         restore_incomplete=False,
+        failed_checks=last.failed_checks
+        if not candidates and verdict != "pass"
+        else (),
     )
     taken = None if chosen is None else chosen[0]
     converged_still = (
@@ -5490,6 +5674,32 @@ def _choose(
         warnings=said,
         stages=[_stage_entry(name, outcome) for name, _, outcome, _ in runs],
     )
+
+
+def _air_crossed_warnings(
+    outcome: OptimizeOutcome, applied: dict[str, float] | None
+) -> list[str]:
+    """Return the ``air_crossed`` text of a run thrown away for an air gap.
+
+    Args:
+        outcome: The outcome, whose ``failed_checks`` are read.
+        applied: The floors applied, or None without floors.
+
+    Returns:
+        One text that says what held the air gaps' edges when a check of an
+        air gap failed, else nothing.
+    """
+    if not any(n.startswith("edge_thickness_air_s") for n in outcome.failed_checks):
+        return []
+    if "min_edge_air" not in (applied or {}):
+        return [
+            "air_crossed: floors had no min_edge_air, so no floor held the edges "
+            "of the air gaps."
+        ]
+    return [
+        "air_crossed: min_edge_air is a penalty, read at another beam size than "
+        "this check, usually that of the start."
+    ]
 
 
 def _stopped_warnings(outcome: OptimizeOutcome) -> list[str]:
@@ -5572,6 +5782,11 @@ class _StepObserver:
         self._merit = (lambda: problem.sum_squared()) if merit is None else merit
         self._firm = firm
         self.started: float | None = None
+        # a run may hold another aiming while a step is read; the window gets
+        # the lens's own, as it was before the run
+        self._aiming: dict[str, Any] | None = None
+        with contextlib.suppress(Exception):  # an unreadable lens sends no step
+            self._aiming = dict(lens.ray_tracer.ray_aiming_config)
 
     def on_start(self, state: Any) -> None:
         """Note when the optimizer started; the session opens the run itself."""
@@ -5598,6 +5813,8 @@ class _StepObserver:
             evals = None
         try:
             optic = self._lens.to_dict()
+            if self._aiming is not None and "ray_tracer" in optic:
+                optic["ray_tracer"]["ray_aiming_config"] = dict(self._aiming)
             # a step without its gaps would take the table off the window
             gaps = None if self._zoom is None else self._gaps()
         except Exception:  # noqa: BLE001 - no snapshot, no step event
@@ -6226,9 +6443,13 @@ class DesignSession(LensSession):
 
         Give exactly one of the arguments. A ``.json`` file with the key
         ``configurations`` is a zoom file: it is loaded as a zoom with its
-        positions, and only a file that save_lens wrote is taken. A lens that
-        comes with pickups or solves keeps its values and not the links: a
-        ``links_fixed`` warning names them.
+        positions, and only a file that save_lens wrote is taken. A ``.json``
+        file the window saved with its table of positions, or a file of
+        ``trail/``, loads as a zoom too; a ``zoom_not_taken`` warning says when
+        only one position was loaded. A lens that comes with pickups or solves
+        keeps its values and not the links: a ``links_fixed`` warning names
+        them. A paraxial lens gets real ray aiming, and a ``ray_aiming``
+        warning says so.
 
         Args:
             path: An Optiland JSON, Zemax (.zmx), CODE V (.seq) or OSLO (.len)
@@ -6267,6 +6488,7 @@ class DesignSession(LensSession):
                     f"{did_you_mean(sample, samples.__all__)}",
                 )
             said: list[str] = []
+            not_taken: list[str] = []
             rebuilt = None
             if sample is None and path is not None:
                 file = self._resolve(path)
@@ -6276,6 +6498,9 @@ class DesignSession(LensSession):
                         result = self._load_zoom(data)
                         self._linked_files.discard(file)  # a zoom has no links
                         return result
+                    window, not_taken = _window_zoom(file)
+                    if window is not None:
+                        return self._load_window_zoom(file, *window)
                     rebuilt = _json_without_links(file)
             if rebuilt is not None:
                 lens, texts = rebuilt
@@ -6331,11 +6556,13 @@ class DesignSession(LensSession):
                 else:
                     self._linked_files.discard(file)
             result["warnings"] = [
+                *_real_aiming(lens),
                 *fixed,
                 *result.get("warnings", []),
                 *said,
                 *_loose_glass_warnings(lens),
                 *glass_range_warnings(lens),
+                *not_taken,
             ]
             return result
 
@@ -6381,17 +6608,67 @@ class DesignSession(LensSession):
                 fix="load a zoom file written by save_lens, or load one lens and "
                 "use set_zoom",
             ) from exc
+        return self._keep_zoom(lens, zoom, warns)
+
+    def _load_window_zoom(
+        self, file: Path, lens: Optic, zoom: Zoom, warns: list[str], texts: list[str]
+    ) -> dict[str, Any]:
+        """Store the zoom of a file the window saved, as :func:`_table_zoom` gave it.
+
+        Args:
+            file: The file it came from, kept in mind when it held links.
+            lens: The lens of the first position, without links.
+            zoom: The table of the other positions.
+            warns: The warnings of set_zoom.
+            texts: One text per link taken off.
+
+        Returns:
+            The answer of load_lens.
+        """
+        fixed = []
+        if texts:
+            fixed = [
+                _links_fixed(
+                    texts,
+                    "the first position of the file",
+                    "The file is unchanged; save under another name to keep its "
+                    "links. The other positions here differ from the first in the "
+                    "gaps of the table only.",
+                )
+            ]
+        result = self._keep_zoom(lens, zoom, warns, fixed)
+        if texts:
+            self._linked_files.add(file)
+        else:
+            self._linked_files.discard(file)
+        return result
+
+    def _keep_zoom(
+        self, lens: Optic, zoom: Zoom, warns: list[str], fixed: Sequence[str] = ()
+    ) -> dict[str, Any]:
+        """Store a loaded zoom and return the answer of load_lens.
+
+        Args:
+            lens: The lens of position 0.
+            zoom: The table of the other positions.
+            warns: The warnings of set_zoom.
+            fixed: The ``links_fixed`` warning, if there is one.
+        """
+        warnings_of_load = [
+            *_real_aiming(lens),
+            *fixed,
+            *warns,
+            *_loose_glass_warnings(lens),
+            *glass_range_warnings(lens),
+        ]
+        # stored last: a warning that fails leaves no lens behind
         handle = self._store(lens)["handle"]
         self._zooms[handle] = zoom
         return {
             "handle": handle,
             "num_surfaces": len(lens.surfaces),
             "zoom_positions": len(zoom.names),
-            "warnings": [
-                *warns,
-                *_loose_glass_warnings(lens),
-                *glass_range_warnings(lens),
-            ],
+            "warnings": warnings_of_load,
         }
 
     def new_lens(self) -> dict[str, Any]:
@@ -6404,6 +6681,7 @@ class DesignSession(LensSession):
             lens = Optic()
             lens.surfaces.add(index=0, radius=be.inf, thickness=be.inf)
             lens.surfaces.add(index=1)
+            lens.ray_tracer.set_aiming("robust")
             return self._store(lens)
 
     def copy_lens(self, handle: str) -> dict[str, Any]:
@@ -6553,8 +6831,9 @@ class DesignSession(LensSession):
                 Default all 1. Only with the six.
             vignetting: Optional [vx, vy] per field, each from 0 up to but not
                 including 1. Only with the six.
-            ray_aiming: Optional "paraxial", "iterative" or "robust". With the
-                six: omit to leave it as it is.
+            ray_aiming: Optional "robust" (real, the default for new and loaded
+                lenses), "iterative" or "paraxial". With the six: omit to leave
+                it as it is.
 
         Returns:
             ``readback`` (the settings re-read from the lens), the system
@@ -6757,8 +7036,7 @@ class DesignSession(LensSession):
                 # In front of the finished list: neither cut nor counted.
                 lost = (
                     "ray_aiming: the zemax file does not carry this lens's ray "
-                    f'aiming ("{aiming}"); loaded back, it is traced with '
-                    '"paraxial". Set it again with set_system, or keep a .json copy.'
+                    f'aiming ("{aiming}").'
                 )
                 unique = [lost, *unique]
             result = {
@@ -7628,7 +7906,8 @@ class DesignSession(LensSession):
         come back once with ``field`` null; ``working_fno`` is traced, on axis at
         the primary wavelength, also once; ``min_edge_glass_mm`` is traced, not
         paraxial, also once: the smallest edge thickness of all glasses, as
-        ``verify_lens`` reads it, the mounting rim not included. ``rms_spot_um``,
+        ``verify_lens`` reads it, the mounting rim not included.
+        ``rms_spot_um`` (all colors),
         ``rms_wfe_waves``, ``rms_wfe_poly_waves``, ``distortion_pct``,
         ``lateral_color_um`` and ``relative_illumination`` are measured once per
         field fraction;
@@ -7679,7 +7958,7 @@ class DesignSession(LensSession):
             has ``largest_semi_diameters`` too, and its edges are judged with
             them. The ``basis`` of an unreliable row says so too, and
             each has one warning. One ``ray_aiming`` warning says when rays
-            aimed at the real stop instead of the paraxial pupil (the default)
+            aimed at the real stop instead of the paraxial pupil
             move a spot, a wavefront, ``working_fno`` or the spot behind an MTF by
             more than 5 %, and names what was "Not compared" because iterative
             aiming gave no value; values stay as measured. One ``paraxial_fno``
@@ -7777,7 +8056,7 @@ class DesignSession(LensSession):
             unreliable is not graded: it is ``refused`` with its ``value`` kept,
             ``why`` and the overall ``why`` say so, and it has one warning, to be
             told to the user. One ``ray_aiming`` warning says when rays aimed at
-            the real stop instead of the paraxial pupil (the default) move a
+            the real stop instead of the paraxial pupil move a
             spot, a wavefront, ``working_fno`` or the spot behind an MTF by more
             than 5 %, and names what was "Not compared" because iterative aiming
             gave no value; values and verdicts stay as they are. One
@@ -7991,8 +8270,7 @@ class DesignSession(LensSession):
         and its result. load_lens reads it, and in the window File > Open shows
         it with the Optimization panel filled as far as it holds the call (the
         file's ``optivibe_run.not_in_setup`` lists the rest). To use a run again,
-        load_lens its file (on a zoom then set_zoom with
-        ``optivibe_run.positions``) and call this tool with
+        load_lens its file and call this tool with
         ``optivibe_run.arguments``, changed or not (a weight over 3 must be
         lowered first). Dry runs and the steps of
         ramp_aperture are not saved. No tool deletes these files.
@@ -8170,6 +8448,7 @@ class DesignSession(LensSession):
             ``floor_heights_stale`` when the edge
             floors are not read at the beam that fills the stop, ``floor_start``
             when the start broke a floor,
+            ``air_crossed`` for a run thrown away because an air gap closed,
             ``lateral_color`` when a kept run, outside ramp_aperture, made the
             chief ray's colors spread further apart at the image,
             ``quality_worse``, ``real_aiming`` when the kept lens's edges and air
@@ -8485,7 +8764,9 @@ class DesignSession(LensSession):
                             lens.surfaces[k].set_semi_aperture(height)
                     # Replaces the warnings of the start: the lens that stands,
                     # the result or the restored copy, is judged.
-                    floor_warnings = _floor_result_warnings(groups)
+                    floor_warnings = _floor_result_warnings(
+                        groups, None, outcome.verdict != "pass"
+                    )
                     if edge_floors and outcome.verdict == "pass":
                         # the kept lens carries derived paraxial heights; a
                         # failure is not said, as nothing of this run reads them
@@ -8498,6 +8779,7 @@ class DesignSession(LensSession):
                 *stale,
                 *start_notes,
                 *floor_warnings,
+                *_air_crossed_warnings(outcome, applied),
                 *(_stopped_warnings(outcome) if self._watch_ramp is None else []),
                 *(
                     _no_step_warnings(outcome, moved)
@@ -8533,7 +8815,8 @@ class DesignSession(LensSession):
                 note = _focal_length_warning(original, lens, ops)
                 if note is not None:
                     warns.append(note)
-            answer = _optimize_answer(handle, outcome, applied, warns, readback)
+            aiming = original.ray_tracer.ray_aiming_config["mode"]
+            answer = _optimize_answer(handle, outcome, applied, warns, readback, aiming)
             if made is not None:
                 answer["stages"] = made.stages
             answer["trail"] = None
@@ -8712,7 +8995,7 @@ class DesignSession(LensSession):
                 groups = [_FloorRows(lens, added, free_gaps, curved_gaps)]
                 if judge_start:
                     shortfalls: list[float] = []
-                    notes = _floor_result_warnings(groups, shortfalls)
+                    notes = _floor_result_warnings(groups, shortfalls, True)
                     start_floors = notes, max(shortfalls, default=0.0)
                 if edge_floors:
                     # before any row is read
@@ -9281,7 +9564,9 @@ class DesignSession(LensSession):
                     for k in range(1, len(views[0].surfaces) - 1):
                         height = sizes.get(k, start_heights[k])
                         views[0].surfaces[k].set_semi_aperture(height)
-                floor_warnings = _floor_result_warnings(groups)
+                floor_warnings = _floor_result_warnings(
+                    groups, None, outcome.verdict != "pass"
+                )
         if kept:
             lens, table, _, made = built[0]
             _clear_flat_conics(lens, rows)
@@ -9311,7 +9596,8 @@ class DesignSession(LensSession):
                 _maybe_finite(outcome.quality_after),
             )
         warns += [note for note in (color, quality, focal) if note is not None]
-        answer = _optimize_answer(handle, outcome, applied, warns, readback)
+        aiming = original.ray_tracer.ray_aiming_config["mode"]
+        answer = _optimize_answer(handle, outcome, applied, warns, readback, aiming)
         answer["positions"] = [
             {
                 "index": index,
@@ -10371,6 +10657,7 @@ class DesignSession(LensSession):
                 candidates = []
                 for point in points:
                     _refuse_cancelled(token)
+                    point.optic.ray_tracer.set_aiming("robust")
                     handle = self._store(point.optic)["handle"]
                     stored.append(handle)
                     try:
@@ -11889,11 +12176,6 @@ class DesignSession(LensSession):
         tolerances on a zoom, above all with wavelength "all", need more than the
         default.
 
-        With the default ray aiming the rays need not fill the real stop, and the
-        pupil does not follow the decenters and tilts of a trial. Aim at the real
-        stop (set_system with ray_aiming "iterative") before tolerancing a fast
-        or wide lens.
-
         Args:
             handle: The lens to tolerance.
             operands: 1 to 6 operand rows, as above.
@@ -12086,11 +12368,6 @@ class DesignSession(LensSession):
         shortens the call. Many tolerances on a zoom, above all with wavelength
         "all", need more than the default.
 
-        With the default ray aiming the rays need not fill the real stop, and the
-        pupil does not follow the decenters and tilts of a trial. Aim at the real
-        stop (set_system with ray_aiming "iterative") before tolerancing a fast
-        or wide lens.
-
         Args:
             handle: The lens to tolerance.
             operands: 1 to 20 operand rows.
@@ -12251,9 +12528,6 @@ class DesignSession(LensSession):
         times as long as one color on a lens with three colors.
         Without "all" an operand is at one wavelength, a spot on 1024 even rays.
 
-        Takes about 0.4 s per tolerance with 3 operands; operands with
-        wavelength "all" take longer: rms_wavefront about 1.5 s per tolerance
-        with 2 of them, and rms_spot_size longer than in one color.
         STOP, a client cancel or ``max_seconds`` ends the run and keeps the
         tolerances done; with stop_reason ``cancelled``, do not restart it unless
         the person asks.
@@ -12261,11 +12535,6 @@ class DesignSession(LensSession):
         missing, and which max_seconds would do or what shortens the call. Many
         tolerances on a zoom, above all with wavelength "all", need more than the
         default.
-
-        With the default ray aiming the rays need not fill the real stop, and the
-        pupil does not follow the decenters and tilts of a trial. Aim at the real
-        stop (set_system with ray_aiming "iterative") before tolerancing a fast
-        or wide lens.
 
         Args:
             handle: The lens to tolerance.
@@ -12672,9 +12941,8 @@ def _tolerance_aiming_warning(
                 change,
                 f"the nominal {row} is {value * scale:.3g} {unit}, but "
                 f"{after * scale:.3g} {unit} ({100.0 * change:+.0f} %) with rays "
-                "aimed at the real stop instead of the paraxial pupil (the default). "
-                "The changes found here use the default rays and can be too large or "
-                "too small.",
+                "aimed at the real stop instead of the paraxial pupil. The changes "
+                "found here use the paraxial rays and can be too large or too small.",
             )
         if largest is None and not missing:
             return None
@@ -12684,14 +12952,9 @@ def _tolerance_aiming_warning(
             if len(missing) > assess._MAX_NOT_COMPARED:
                 listed += f"; and {len(missing) - assess._MAX_NOT_COMPARED} more"
             parts.append(f"Not compared, iterative aiming gave no value: {listed}.")
-        mode, time_taken = (
-            ("robust", "")
-            if missing
-            else ("iterative", "; it takes about 3 to 5 times as long")
-        )
         parts.append(
             "For the real stop call set_system with only handle and ray_aiming "
-            f'"{mode}", then this tool again{time_taken}.'
+            '"robust", then this tool again.'
         )
         parts.append("Tell the user.")
         return "ray_aiming: " + " ".join(parts)

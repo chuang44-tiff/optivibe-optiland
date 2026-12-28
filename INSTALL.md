@@ -6,7 +6,8 @@ the window, the optional lens generator, what is put on your computer, how to re
 ## Install
 
 Each way below says what has been tested. On Windows, Claude Code installs the plugin and finds its tools; a
-whole design in a conversation, and the desktop app, are not tested yet.
+whole design with the installed plugin, or in a conversation, and the desktop app, are not tested yet. The
+[demos](demos/README.md) ran without anybody helping, from a copy of the repository.
 
 What you need: [Claude Code](https://code.claude.com/docs/en/setup), or the
 [Claude desktop app](https://claude.com/download) with its Code tab;

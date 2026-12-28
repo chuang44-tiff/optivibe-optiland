@@ -238,7 +238,11 @@ def _alive(pid: int) -> bool:
     # Linux: an orphan stays until the first process collects it, which in a
     # container it may never do. Such a process is over.
     if stat.exists():
-        return stat.read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        try:
+            text = stat.read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            return False  # it ended and was collected since it was asked for
+        return text.rsplit(")", 1)[1].split()[0] != "Z"
     return True
 
 
@@ -960,3 +964,43 @@ def test_every_line_on_stdout_is_json(stand):
     client.close()
 
     _is_json(first + client.rest())
+
+
+def _asked_on_linux(monkeypatch, read, exists=True) -> bool:
+    """``_alive`` of a made-up process, ``/proc`` answering as told."""
+
+    def path_exists(self):
+        return exists
+
+    def read_text(self):
+        if isinstance(read, Exception):
+            raise read
+        return read
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "platform", "linux")
+        patch.setattr(os, "kill", lambda pid, number: None)
+        patch.setattr(Path, "exists", path_exists)
+        patch.setattr(Path, "read_text", read_text)
+        return _alive(7)
+
+
+@pytest.mark.parametrize(
+    ("read", "exists", "alive"),
+    [
+        (ProcessLookupError(), True, False),
+        (FileNotFoundError(), True, False),
+        ("7 (a) b) S 1", True, True),
+        ("7 (a) b) R 1", True, True),
+        ("7 (a) b) Z 1", True, False),
+        (FileNotFoundError(), False, True),
+    ],
+    ids=["gone at the read", "gone at the open", "S", "R", "Z", "no /proc"],
+)
+def test_whether_a_process_lives_is_read_from_proc(monkeypatch, read, exists, alive):
+    assert _asked_on_linux(monkeypatch, read, exists) is alive
+
+
+def test_another_error_of_the_read_goes_up(monkeypatch):
+    with pytest.raises(PermissionError):
+        _asked_on_linux(monkeypatch, PermissionError())

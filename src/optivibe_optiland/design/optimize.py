@@ -57,13 +57,22 @@ if TYPE_CHECKING:
     from optiland.optic import Optic
     from optiland.optimization import BlockContext, CancelToken, Observer
 
-__all__ = ["LateralColorBlock", "OptimizeOutcome", "optimize_and_verify"]
+__all__ = [
+    "LateralColorBlock",
+    "OptimizeOutcome",
+    "merit_no_worse",
+    "optimize_and_verify",
+]
 
 
 _REL = 1e-9
 _ABS = 1e-12
 # A wavelength this close to the primary (um) is the primary: the row would be 0.
 _SAME_COLOR_UM = 1e-9
+# A row of iterative aiming agrees with the robust one within this bound:
+# _AIM_ABS + _AIM_REL * abs(robust row).
+_AIM_ABS = 1e-6
+_AIM_REL = 1e-4
 
 
 def _checked_primary(optic: Optic, wavelength: float, axis: str) -> Any:
@@ -248,9 +257,9 @@ class OptimizeOutcome:
     """Result of :func:`optimize_and_verify`.
 
     Attributes:
-        verdict: ``"pass"`` only if the merit is finite and no worse and the lens
-            re-verifies; ``"fail"`` or ``"refused"`` otherwise, in which case the lens
-            has been restored.
+        verdict: ``"pass"`` only if the merit is finite and no worse beyond
+            rounding and the lens re-verifies; ``"fail"`` or ``"refused"``
+            otherwise, in which case the lens has been restored.
         why: Reason for the verdict.
         merit_before: ``problem.sum_squared()`` before the run.
         merit_after: ``problem.sum_squared()`` recomputed after the run. It is
@@ -291,6 +300,9 @@ class OptimizeOutcome:
             ``"dls"`` run, also after a STOP (0 when no step was accepted);
             ``None`` for the other optimizers, when ``minimize`` itself raised
             and when the run has no count.
+        failed_checks: The names of the checks with verdict ``"fail"`` of the
+            report that threw the run away, on a zoom of the position ``why``
+            names; empty for every other end.
     """
 
     verdict: Verdict
@@ -310,10 +322,27 @@ class OptimizeOutcome:
     sizes: Mapping[int, float] | None = None
     stopped_at_start: bool = False
     evaluations: int | None = None
+    failed_checks: tuple[str, ...] = ()
 
 
 def _scalar(value: object) -> float:
     return float(np.ravel(be.to_numpy(value))[0])
+
+
+def merit_no_worse(before: float, after: float) -> bool:
+    """Whether ``after`` is no worse than ``before``, for finite values.
+
+    Rounding is allowed: writing a variable back with its own value can move a
+    merit in its last digits.
+
+    Args:
+        before: The merit to compare with.
+        after: The merit to judge.
+
+    Returns:
+        ``False`` also when either is NaN.
+    """
+    return after <= before + _REL * abs(before)
 
 
 def _stands_at_start(result: object, start_values: list[float]) -> bool:
@@ -561,6 +590,62 @@ def _asking(problem: OptimizationProblem, token: CancelToken | None) -> Iterator
             problem.update_optics = own
 
 
+def _iterative_agrees(problem: OptimizationProblem, lenses: list[Optic]) -> bool:
+    """Whether iterative aiming gives the rows of robust aiming.
+
+    ``lenses`` hold robust aiming and come back with iterative aiming, whatever
+    the answer; the caller puts their configs back.
+    """
+    robust = np.ravel(be.to_numpy(problem.residual_vector()))
+    for lens in lenses:
+        config = lens.ray_tracer.ray_aiming_config
+        keys = {k: config[k] for k in ("max_iter", "tol") if k in config}
+        lens.ray_tracer.set_aiming("iterative", **keys)
+    try:
+        iterative = np.ravel(be.to_numpy(problem.residual_vector()))
+    except Exception:  # noqa: BLE001 - iterative aiming cannot trace these lenses
+        return False
+    return bool(
+        iterative.shape == robust.shape
+        and np.isfinite(robust).all()
+        and np.isfinite(iterative).all()
+        and (np.abs(iterative - robust) <= _AIM_ABS + _AIM_REL * np.abs(robust)).all()
+    )
+
+
+@contextlib.contextmanager
+def _fast_aiming(problem: OptimizationProblem, lenses: list[Optic]) -> Iterator[None]:
+    """Run a ``"dls"`` run on robust lenses with iterative aiming, while open.
+
+    When every lens is ``"robust"`` and the rows of iterative aiming agree with
+    its rows at the start, the lenses hold iterative aiming, with their own
+    ``max_iter`` and ``tol``. Every lens's config is put back on the way out.
+
+    Known limits: the start check does not prove that iterative aiming works all
+    the way. A failed evaluation is a rejected step.
+
+    Args:
+        problem: The problem of the run, with rows on ``lenses``.
+        lenses: Every lens of the run.
+
+    Yields:
+        Nothing.
+    """
+    # copies, here and on the way back: a change in place cannot reach them
+    configs = [dict(lens.ray_tracer.ray_aiming_config) for lens in lenses]
+    modes = [config.get("mode", "paraxial") for config in configs]
+    try:
+        if all(mode == "robust" for mode in modes) and not _iterative_agrees(
+            problem, lenses
+        ):
+            for lens, config in zip(lenses, configs, strict=True):
+                lens.ray_tracer.ray_aiming_config = dict(config)
+        yield
+    finally:
+        for lens, config in zip(lenses, configs, strict=True):
+            lens.ray_tracer.ray_aiming_config = dict(config)
+
+
 class _WallClock(StoppingBase):
     """End a run once a wall-clock budget has been spent.
 
@@ -702,7 +787,7 @@ def optimize_and_verify(
     after_run: Callable[[], str | None] | None = None,
     **kwargs: object,
 ) -> OptimizeOutcome:
-    """Optimize, then keep the result only if it is finite, no worse and still verifies.
+    """Optimize, then keep a finite, verified result no worse beyond rounding.
 
     Both merits are ``problem.sum_squared()`` (the optimizer's own objective may weight
     differently). On any failure the lens is restored in place to its starting radii,
@@ -842,7 +927,12 @@ def optimize_and_verify(
             if budget is not None or cancel_token is not None:
                 clock = _WallClock(math.inf if budget is None else budget)
             try:
-                with _asking(problem, cancel_token):
+                # Inside this ``try``: ``_restore`` compares each lens with its
+                # snapshot, so the lens's own aiming has to be back by then.
+                with (
+                    _fast_aiming(problem, list(views.values())),
+                    _asking(problem, cancel_token),
+                ):
                     result = minimize(
                         problem,
                         "dls",
@@ -981,7 +1071,9 @@ def optimize_and_verify(
                 f"the result could not be read: {type(exc).__name__}: {str(exc)[:200]}"
             )
 
-    def failed(verdict: Verdict, why: str) -> OptimizeOutcome:
+    def failed(
+        verdict: Verdict, why: str, failed_checks: tuple[str, ...] = ()
+    ) -> OptimizeOutcome:
         note = _restore(problem, start_values, snapshots)
         if note:
             verdict = "fail"
@@ -1002,13 +1094,14 @@ def optimize_and_verify(
             quality_after=quality_after,
             stopped_at_start=unmoved and not note,
             evaluations=evaluations,
+            failed_checks=failed_checks,
         )
 
     if merit_after is None or not math.isfinite(merit_after):
         return failed(
             "fail", f"the merit after optimizing is not finite ({merit_after})"
         )
-    if merit_after > merit_before:
+    if not merit_no_worse(merit_before, merit_after):
         return failed(
             "fail", f"the merit got worse ({merit_before:.6g} -> {merit_after:.6g})"
         )
@@ -1020,6 +1113,7 @@ def optimize_and_verify(
             return failed(
                 "refused" if report.verdict == "refused" else "fail",
                 f"the optimized lens does not verify ({report.verdict}): {report.why}",
+                tuple(c.name for c in report.checks if c.verdict == "fail"),
             )
         found.extend(report.warnings)
         sizes = dict(report.semi_diameters)
@@ -1032,6 +1126,7 @@ def optimize_and_verify(
                 return failed(
                     "refused" if report.verdict == "refused" else "fail",
                     f"position {name} does not verify ({report.verdict}): {report.why}",
+                    tuple(c.name for c in report.checks if c.verdict == "fail"),
                 )
             found.extend(f"{name}: {text}" for text in report.warnings)
     if refusal is not None:

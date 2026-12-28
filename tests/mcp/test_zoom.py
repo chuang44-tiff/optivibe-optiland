@@ -1291,6 +1291,7 @@ def test_a_zoom_is_saved_and_loaded_as_a_zoom(tmp_path, build, evaluates):
     """
     first = DesignSession(tmp_path)
     handle = _put(first, build())
+    first._get(handle).ray_tracer.set_aiming("robust")  # as a loaded lens has it
     made = first.set_zoom(handle, _positions())
     saved = _strict(first.save_lens(handle, "z.json"))
     assert set(saved) == {
@@ -1362,6 +1363,7 @@ def test_a_loose_glass_of_a_zoom_file_is_warned_of(tmp_path):
         lens.updater.set_material(Material("n-bk"), 1)
     session = DesignSession(tmp_path)
     handle = _put(session, lens)
+    session._get(handle).ray_tracer.set_aiming("robust")  # no aiming warning
     made = session.set_zoom(handle, _positions())
     session.save_lens(handle, "z.json")
     warnings_ = session.load_lens(path="z.json")["warnings"]
@@ -1828,6 +1830,8 @@ MISSING_B = "not traced or judged, so without a beam in the sizes used here: b."
 
 def _cooke_zoom(session) -> str:
     handle = session.load_lens(sample="CookeTriplet")["handle"]
+    # the sizes these tests name are those of paraxial aiming
+    session._get(handle).ray_tracer.set_aiming("paraxial")
     session.set_zoom(
         handle,
         [{"name": n, "gaps": {"2": g}} for n, g in zip("abc", (6.0, 6.5, 7.0))],

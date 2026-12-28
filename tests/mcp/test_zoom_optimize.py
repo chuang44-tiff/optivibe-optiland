@@ -20,6 +20,8 @@ pytest.importorskip("mcp")
 
 from optiland.optimization import CancelToken, OptimizationProblem  # noqa: E402
 
+from optiland.optimization.evaluators import FiniteDiffEvaluator  # noqa: E402
+from optiland.surfaces import Surface  # noqa: E402
 from optivibe_optiland import session as ses  # noqa: E402
 from optivibe_optiland.design import optimize as opt  # noqa: E402
 from optivibe_optiland.design.zoom import position_lens  # noqa: E402
@@ -1380,3 +1382,82 @@ def test_a_plain_run_sends_the_keys_it_sent_before(tmp_path, monkeypatch):
             "values",
             "evals",
         }
+
+
+def test_a_robust_zoom_runs_iterative_and_aims_at_every_position(
+    session, monkeypatch
+):
+    """Shared variables only. The traces spent on aiming show that the slopes
+    aim again: an aim solve traces from surface 1 to the stop only, so they are
+    the traces at surface 1 less those at the image surface.
+
+    Mutations: only position 0 is switched; only position 0 is put back; the
+    slopes reuse the aim, from the start or from the second Jacobian on.
+    """
+    handle = _put(session)
+    session._get(handle).ray_tracer.set_aiming("robust")
+    _strict(session.set_zoom(handle, _positions(GAPS[:2], NAMES[:2])))
+
+    views: list = []
+    seen = {"jacobian": [], "after_run": [], "verify": []}
+    # the traces of each jacobian call, and those outside of all
+    traces = {"inside": None, "columns": [], "outside": {}}
+
+    def modes():
+        return [view.ray_tracer.ray_aiming_config["mode"] for view in views]
+
+    real_oav = ses.optimize_and_verify
+
+    def spy(problem, lens, optimizer, **kwargs):
+        views[:] = kwargs["positions"].values()
+        after = kwargs["after_run"]
+
+        def after_run():
+            seen["after_run"].append(modes())
+            return after()
+
+        kwargs["after_run"] = after_run
+        return real_oav(problem, lens, optimizer, **kwargs)
+
+    real_verify = opt.verify_system
+
+    def verify(lens, **kwargs):
+        seen["verify"].append(modes())
+        return real_verify(lens, **kwargs)
+
+    real_jacobian = FiniteDiffEvaluator.jacobian
+
+    def jacobian(self, *args, **kwargs):
+        seen["jacobian"].append(modes())
+        traces["inside"] = {}
+        traces["columns"].append(traces["inside"])
+        try:
+            return real_jacobian(self, *args, **kwargs)
+        finally:
+            traces["inside"] = None
+
+    real_trace = Surface.trace
+
+    def trace(self, *args, **kwargs):
+        count = traces["outside" if traces["inside"] is None else "inside"]
+        count[id(self)] = count.get(id(self), 0) + 1
+        return real_trace(self, *args, **kwargs)
+
+    def aiming(count, view):
+        first, image = view.surfaces[1], view.surfaces[-1]
+        return count.get(id(first), 0) - count.get(id(image), 0)
+
+    monkeypatch.setattr(ses, "optimize_and_verify", spy)
+    monkeypatch.setattr(opt, "verify_system", verify)
+    monkeypatch.setattr(FiniteDiffEvaluator, "jacobian", jacobian)
+    monkeypatch.setattr(Surface, "trace", trace)
+
+    answer = _run(session, handle, [RADIUS_1], default_merit=SPOT, maxiter=6)
+
+    assert answer["verdict"] == "pass", answer["why"]
+    assert len(seen["jacobian"]) >= 2
+    assert all(found == ["iterative"] * 2 for found in seen["jacobian"])
+    assert seen["after_run"] == [["robust"] * 2]
+    assert seen["verify"] == [["robust"] * 2] * 2
+    assert all(aiming(traces["outside"], view) > 0 for view in views)
+    assert all(aiming(call, view) > 0 for call in traces["columns"] for view in views)

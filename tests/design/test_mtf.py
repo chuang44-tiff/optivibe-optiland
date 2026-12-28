@@ -620,6 +620,8 @@ def _grade(tmp_path, rows, grid=(0.0, 0.7, 1.0)) -> dict:
     session = DesignSession(str(tmp_path))
     path = _rows_file(tmp_path, rows, grid)
     handle = session.load_lens(sample="DoubleGauss")["handle"]
+    # values are compared bit for bit with a lens that aims paraxially
+    session._get(handle).ray_tracer.set_aiming("paraxial")
     result = session.grade(handle, path)
     assert result["system"]["verdict"] == "pass", result["why"]
     json.dumps(result, allow_nan=False)
@@ -651,6 +653,7 @@ def test_evaluate_and_grade_name_the_cause(
 
     session = DesignSession(str(tmp_path))
     handle = session.load_lens(sample="DoubleGauss")["handle"]
+    session._get(handle).ray_tracer.set_aiming("paraxial")
     evaluated = session.evaluate(handle, ["mtf_poly"], [0.7], [nu])
     assert evaluated["rows"][0]["value"] == m.value
     assert evaluated["rows"][0]["code"] is None

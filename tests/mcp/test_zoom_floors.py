@@ -104,9 +104,9 @@ def _judged_heights(monkeypatch):
     seen = []
     real = ses._floor_result_warnings
 
-    def spy(groups):
+    def spy(groups, *args):
         seen.append(_heights(groups[0].lens))
-        return real(groups)
+        return real(groups, *args)
 
     monkeypatch.setattr(ses, "_floor_result_warnings", spy)
     return seen
@@ -845,7 +845,7 @@ def test_an_incomplete_restore_keeps_the_notes_of_the_rows_taken_off(
     handle = _zoom(session)
     _end_as(monkeypatch, verdict="fail", restore_incomplete=True)
 
-    def judged(groups):
+    def judged(*args):
         raise AssertionError("a row was judged")
 
     monkeypatch.setattr(ses, "_floor_result_warnings", judged)
@@ -985,7 +985,7 @@ def test_a_zoom_put_back_is_judged_at_its_traced_sizes(session, monkeypatch):
     assert _surface_1(answer) == [
         _under(edge, "(flat rim on surface 2)", edge / 0.9).replace(
             ", and no variable can change it",
-            "; run optimize again from here, or change the floor",
+            "; this is the lens from before the call",
         )
     ]
 

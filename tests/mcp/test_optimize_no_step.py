@@ -110,7 +110,9 @@ def test_no_step_keeps_the_merit_and_the_quality_of_the_start(monkeypatch, stop)
 
 def test_no_step_on_a_lens_that_does_not_verify_is_not_a_pass(monkeypatch):
     """Mutation: a run without a step kept without being judged."""
-    report = SimpleNamespace(verdict="fail", why="no", warnings=(), semi_diameters={})
+    report = SimpleNamespace(
+        verdict="fail", why="no", warnings=(), semi_diameters={}, checks=()
+    )
     monkeypatch.setattr(opt, "verify_system", lambda *args, **kwargs: report)
     lens = _base()
     _run_of(monkeypatch)

@@ -289,7 +289,7 @@ def test_an_attempt_that_failed_by_itself_keeps_its_own_why(tmp_path, monkeypatc
 
     def verify(lens, **kwargs):
         if seen.token.cancelled:
-            return SimpleNamespace(verdict="fail", why="no", warnings=())
+            return SimpleNamespace(verdict="fail", why="no", warnings=(), checks=())
         return real(lens, **kwargs)
 
     monkeypatch.setattr(opt, "verify_system", verify)

@@ -575,7 +575,7 @@ def test_set_system_says_it(session):
     # mutation: set_system left out
     handle = _lens(session, VISIBLE, first="N-BK7")
     _said(session.set_system(handle, **_system(BEYOND)))
-    _said(session.set_system(handle, ray_aiming="robust"))
+    _said(session.set_system(handle, ray_aiming="iterative"))
     assert _glass(session.set_system(handle, **_system(VISIBLE))) == []
 
 

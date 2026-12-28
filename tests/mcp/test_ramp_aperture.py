@@ -325,6 +325,8 @@ def test_a_real_ramp_walks_the_epd_to_the_target_and_keeps_the_last_step(
 def test_a_real_ramp_in_coarse_steps_ends_at_a_ceiling_below_the_target(
     session, cooke
 ):
+    # the steps below are those of paraxial aiming
+    session._get(cooke).ray_tracer.set_aiming("paraxial")
     result = session.ramp_aperture(
         cooke,
         15.0,
@@ -356,7 +358,12 @@ def test_a_real_ramp_in_coarse_steps_ends_at_a_ceiling_below_the_target(
 def test_the_stored_lens_is_the_one_optimize_left_under_the_key(
     session, cooke, monkeypatch
 ):
-    # mutation: accepted = trial, so the handle keeps the un-optimized design
+    """About which lens the ramp stores, so with paraxial aiming: real aiming makes
+    the same ramp about three times as long.
+
+    Mutation: accepted = trial, so the handle keeps the un-optimized design.
+    """
+    session._get(cooke).ray_tracer.set_aiming("paraxial")
     real = DesignSession.optimize
     left = {}
 

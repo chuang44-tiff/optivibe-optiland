@@ -413,8 +413,8 @@ def _aimed_radii(
 ) -> tuple[dict[int, float], bool, str | None]:
     """Trace a copy of the lens with robust ray aiming, which fills the real stop.
 
-    The default (paraxial) aiming can miss the stop off axis, so that its beam can
-    be narrower or wider than the one that fills the stop.
+    Paraxial aiming can miss the stop off axis, so that its beam can be narrower
+    or wider than the one that fills the stop.
 
     Args:
         lens: The lens, aimed with the paraxial method. It is not modified.
@@ -452,6 +452,88 @@ def _aimed_radii(
     )
 
 
+def _point(x: float, y: float, skew: bool) -> str:
+    """A height in mm as the ``image_height`` warning writes it; -0.0 as 0."""
+    if skew:
+        return f"({x + 0.0:.4g}, {y + 0.0:.4g})"
+    return f"{y + 0.0:.4g}"
+
+
+def _height_note(lens: Optic) -> str | None:
+    """Say when a field by real image height lands at another height.
+
+    With real ray aiming, Optiland 0.7.1 finds the object field of such a height
+    with the chief ray through the paraxial pupil, so the traced chief ray can
+    land elsewhere.
+
+    Args:
+        lens: The lens. It is not modified.
+
+    Returns:
+        The ``image_height`` warning, or None. A lens with fields of another type,
+        with paraxial aiming or with no height above 1e-9 mm is not traced.
+    """
+    if _field_type(lens) != "RealImageHeightField":
+        return None
+    if lens.ray_tracer.ray_aiming_config["mode"] == "paraxial":
+        return None
+    wanted = [(_f(field.x), _f(field.y)) for field in lens.fields]
+    largest = max((math.hypot(x, y) for x, y in wanted), default=0.0)
+    # so small that the squares and the bound would underflow
+    if largest <= 1e-9:
+        return None
+    try:
+        coords = np.array(lens.fields.get_field_coords(), dtype=float)
+        pupil = np.zeros(len(coords))
+        rays = lens.trace_generic(
+            Hx=coords[:, 0],
+            Hy=coords[:, 1],
+            Px=pupil,
+            Py=pupil,
+            wavelength=lens.primary_wavelength,
+        )
+        landed = list(zip(wanted, _arr(rays.x), _arr(rays.y), strict=True))
+    except Exception as exc:  # noqa: BLE001 - a warning, never the check's failure
+        return (
+            "image_height: the heights the fields reach could not be checked "
+            f"({type(exc).__name__}: {str(exc)[:120]}). Tell the user."
+        )
+    worst, over, lost = None, 1.0, 0
+    for (x, y), at_x, at_y in landed:
+        miss = math.hypot(at_x - x, at_y - y)
+        if not math.isfinite(miss):
+            lost += 1
+            continue
+        # the second part keeps a field near the axis quiet
+        ratio = miss / (0.005 * math.hypot(x, y) + 0.0005 * largest)
+        if ratio > over:
+            worst, over = (x, y, at_x, at_y, miss), ratio
+    if worst is None:
+        if not lost:
+            return None
+        heights, their = ("height", "its") if lost == 1 else ("heights", "their")
+        return (
+            f"image_height: the {heights} of {lost} of {len(wanted)} fields could not "
+            f"be checked: {their} chief ray does not come through. Tell the user."
+        )
+    x, y, at_x, at_y, miss = worst
+    skew = max(abs(x), abs(at_x)) > 1e-6 * largest
+    size = math.hypot(x, y)
+    if size:
+        share = 100.0 * miss / size
+        off = f"{share:.2g} %" if share < 10 else f"{share:.0f} %"
+    else:
+        off = f"{miss:.4g} mm"
+    return (
+        "image_height: with real ray aiming, fields by real image height land at "
+        f"other heights than asked here. The worst: asked {_point(x, y, skew)} mm, "
+        f"reached {_point(at_x, at_y, skew)} mm ({off} off). What the rays say about "
+        "this lens is for the heights reached. Fields by angle, or by object height "
+        "for a near object, do not have this; a criteria file must then name the "
+        "same field type. Tell the user."
+    )
+
+
 @dataclass(frozen=True)
 class Beams:
     """What the rays of one lens say, so that it can be judged more than once.
@@ -465,12 +547,16 @@ class Beams:
             failed.
         aiming_note: The ``real_aiming`` warning, when the beam that fills the
             stop of a lens with paraxial aiming could not be traced; else None.
+        height_note: The ``image_height`` warning, when a field by real image
+            height lands at another height or cannot be checked; else None, also
+            when a trace failed.
     """
 
     failures: tuple[Check, ...]
     vignetted: Mapping[float, float]
     radii: Mapping[int, float] | None
     aiming_note: str | None
+    height_note: str | None = None
 
 
 def _beams(lens: Optic) -> Beams:
@@ -496,6 +582,7 @@ def _beams(lens: Optic) -> Beams:
         MappingProxyType(dict(traces.vignetted)),
         None if radii is None else MappingProxyType(dict(radii)),
         aiming_note,
+        None if traces.failures else _height_note(lens),
     )
 
 
@@ -1173,6 +1260,8 @@ def verify_system(
     warns.extend(rims)
     if beams.aiming_note is not None:
         warns.append(beams.aiming_note)
+    if beams.height_note is not None:
+        warns.append(beams.height_note)
 
     verdict, why = _verdict(checks)
     semi = MappingProxyType(dict(sorted((radii or {}).items())))

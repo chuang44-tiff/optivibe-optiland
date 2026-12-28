@@ -1,0 +1,135 @@
+# Run 2, step by step
+
+Made from the recording of the run: the agent's own words, unedited, and one line for each tool call. The minute
+is the time since the start. A lens the agent works on has a name such as `lens-9`; a copy gets a new one.
+
+- 0.0: `Read` `brief.md`
+- 0.0: `Skill` optiland-design
+- 0.0: `status`
+- 0.3: `Read` `merit-and-optimization.md`
+- 0.3: `starting_points`. Refused: [not_installed] optiland.design needs the optional 'protolens' package
+- 0.3: `list_samples`
+- 0.3: `Read` `grading-and-acceptance.md`
+- 0.3: `Read` `glass-and-manufacturability.md`
+- 1.0: `Write` `criteria.json`
+- 1.0: `new_lens` -> lens-1
+- 1.1: `build_lens` lens-1, 15 surfaces
+- 1.1: `scale_lens` lens-1
+- 1.1: `set_surface` lens-1: surface 0, thickness 500
+- 1.1: `set_system` lens-1: aperture_type, aperture_value, field_type, fields, wavelengths, primary_index, wavelength_weights
+- 1.1: `image_solve` lens-1
+- 1.1: `save_candidate` lens-1 as `before`
+- 1.2: `grade` lens-1: fail
+- 1.2: `render_layout` lens-1
+- 3.6: `copy_lens` lens-1 -> lens-2
+- 3.7: `optimize` lens-2. Refused: [bad_input] variables[0] has unknown keys ['surface_number']; the keys are type, surface, coeff, min, max
+- 3.8: `optimize` lens-2, 25 variables, floors on: 29 iterations, 131 s, merit 145.3 -> 0.02865, kept
+- 6.3: `optimize` lens-2, 25 variables, floors on: 37 iterations, 111 s, merit 125.7 -> 2.673, kept
+- 6.3: `evaluate` lens-2: mtf_poly, lateral_color_um, rms_wfe_waves, distortion_pct
+- 8.7: `set_system` lens-2: ray_aiming
+- 8.8: `optimize` lens-2, 25 variables, floors on: 16 iterations, 133 s, merit 18.22 -> 5.175, kept
+- 8.8: `save_candidate` lens-2
+- 8.8: `evaluate` lens-2: mtf_poly
+- 8.8: `render_layout` lens-2
+- 12.3: `copy_lens` lens-2 -> lens-3
+- 12.4: `build_lens` lens-3, 17 surfaces
+- 12.4: `image_solve` lens-3
+- 12.4: `first_order` lens-3
+- 12.5: `optimize` lens-3, 28 variables, floors on: 57 iterations, 307 s, merit 1794 -> 1.129, kept
+- 12.5: `save_candidate` lens-3
+- 18.4: `copy_lens` lens-3 -> lens-4
+- 18.4: `insert_surface` lens-4: surface 14, radius -300, thickness 0.4, material air
+- 18.4: `insert_surface` lens-4: surface 14, radius 75, thickness 3, material N-LAK8/schott
+- 18.4: `set_surface` lens-4: surface 16, radius 85, thickness 3.5
+- 18.4: `set_surface` lens-4: surface 17, radius -160
+- 18.5: `optimize` lens-4, 31 variables, floors on: 34 iterations, 312 s, merit 7868 -> 0.9662, kept
+- 18.6: `save_candidate` lens-4
+- 18.6: `evaluate` lens-4: mtf_poly, rms_wfe_waves, working_fno, distortion_pct, lateral_color_um
+- 25.1: `optimize` lens-4, 29 variables, floors on: 27 iterations, 244 s, merit 55.28 -> 0.5289, kept
+- 25.1: `save_candidate` lens-4
+- 25.1: `evaluate` lens-4: mtf_poly, working_fno, distortion_pct
+- 30.3: `copy_lens` lens-4 -> lens-5
+- 30.4: `build_lens` lens-5, 21 surfaces
+- 30.4: `image_solve` lens-5
+- 30.5: `optimize` lens-5, 29 variables, floors on: 30 iterations, 306 s, merit 7095 -> 0.4631, kept
+- 30.5: `save_candidate` lens-5
+- 30.5: `evaluate` lens-5: mtf_poly, working_fno, distortion_pct, rms_wfe_waves
+- 30.6: `render_layout` lens-5
+- 37.2: `optimize` lens-5, 30 variables, floors on: 23 iterations, 247 s, merit 4.056 -> 2.757, kept
+- 37.2: `save_candidate` lens-5
+- 37.2: `evaluate` lens-5: mtf_poly, distortion_pct, rms_wfe_waves
+- 42.9: `copy_lens` lens-5 -> lens-6
+- 42.9: `set_surface` lens-6: surface 11, radius 22, material N-LAK33B/schott
+- 42.9: `set_surface` lens-6: surface 10, radius -13.5
+- 42.9: `set_surface` lens-6: surface 12, radius -20
+- 43.1: `optimize` lens-6, 29 variables, floors on: 30 iterations, 256 s, merit 211.9 -> 0.6038, kept
+- 43.1: `save_candidate` lens-6
+- 43.1: `evaluate` lens-6: mtf_poly, distortion_pct, rms_wfe_waves
+- 48.5: `copy_lens` lens-6 -> lens-7
+- 48.5: `set_surface` lens-7: surface 21, thickness 12.31
+- 48.5: `evaluate` lens-7: mtf_poly
+- 48.5: `set_surface` lens-7: surface 21, thickness 12.29
+- 48.5: `evaluate` lens-7: mtf_poly
+- 49.8: `build_lens` lens-7, 21 surfaces
+- 49.9: `optimize` lens-7, 29 variables, floors on: 27 iterations, 174 s, merit 197.6 -> 0.6331, kept
+- 49.9: `save_candidate` lens-7
+- 49.9: `evaluate` lens-7: mtf_poly, rms_wfe_waves
+- 53.9: `copy_lens` lens-7 -> lens-8
+- 54.1: `optimize` lens-8. Refused: [bad_input] operands[4] cannot be evaluated as a 'lateral_color' operand: missing a required argument: 'Hx'
+- 54.1: `save_candidate` lens-8
+- 54.1: `grade` lens-8: refused
+- 54.1: `render_layout` lens-8
+- 55.5: `optimize` lens-8, 29 variables, floors on: 8 iterations, 240 s, merit 1.94 -> 1.262, kept
+- 55.5: `save_candidate` lens-8
+- 55.5: `evaluate` lens-8: mtf_poly, distortion_pct, lateral_color_um
+- 61.4: `copy_lens` lens-7 -> lens-9
+- 61.4: `set_surface` lens-9: surface 3, material N-PSK53A/schott
+- 61.4: `evaluate` lens-9: lateral_color_um, mtf_poly, distortion_pct
+- 61.5: `find_glasses` catalog schott, nd_min 1.48, nd_max 1.64, vd_min 66
+- 62.3: `optimize` lens-9, 29 variables, floors on: 10 iterations, 211 s, merit 1.568 -> 0.6598, kept
+- 62.3: `save_candidate` lens-9
+- 62.4: `evaluate` lens-9: mtf_poly, distortion_pct, lateral_color_um
+- 67.4: `copy_lens` lens-9 -> lens-10
+- 67.4: `set_surface` lens-10: surface 21, thickness 12.309
+- 67.4: `evaluate` lens-10: mtf_poly, lateral_color_um, distortion_pct
+- 67.4: `set_surface` lens-10: surface 21, thickness 12.297
+- 67.4: `evaluate` lens-10: mtf_poly
+- 68.2: `set_surface` lens-10: surface 21, thickness 12.307
+- 68.3: `optimize` lens-10, 33 variables, floors on: 18 iterations, 261 s, merit 1.23 -> 1.159, kept
+- 68.4: `save_candidate` lens-10
+- 68.4: `grade` lens-10: fail
+- 74.1: `copy_lens` lens-9 -> lens-11
+- 74.1: `image_solve` lens-11
+- 74.1: `set_surface` lens-11: surface 9, thickness 1.73
+- 74.2: `image_solve` lens-11
+- 74.2: `set_surface` lens-11: surface 21, thickness 12.302
+- 74.2: `evaluate` lens-11: mtf_poly, lateral_color_um, distortion_pct
+- 74.2: `set_surface` lens-11: surface 10, radius -17.6
+- 74.2: `image_solve` lens-11
+- 75.0: `copy_lens` lens-9 -> lens-12
+- 75.1: `build_lens` lens-12, 21 surfaces
+- 75.1: `image_solve` lens-12
+- 75.1: `set_surface` lens-11: surface 21, thickness 12.346
+- 75.1: `evaluate` lens-11: mtf_poly
+- 75.3: `set_surface` lens-12: surface 21, thickness 12.306
+- 75.4: `evaluate` lens-12: mtf_poly, lateral_color_um, distortion_pct
+- 75.4: `save_candidate` lens-12
+- 75.4: `status`
+
+**76.5 min.** Candidate 14 passes all 17 graded rows, 76 minutes in. Next are the checks the grader doesn't cover: chief-ray angle, air separations and the drawing. After that I'll promote it.
+
+- 76.5: `load_lens` candidates/camera_014.json -> lens-13
+- 76.6: `optimize` lens-13, dry run
+- 76.6: `optimize` lens-1, dry run
+- 76.7: `render_layout` lens-13
+- 76.7: `grade` lens-13: pass
+
+**77.4 min.** The grade holds after reloading the saved file. In the drawing, S19 and S20 come very close at the rim, so I'm measuring that air gap with the tool before I promote.
+
+- 77.4: `optimize` lens-13, dry run
+- 77.4: `optimize` lens-13, dry run
+- 77.5: `promote_best` candidate 14
+- 77.5: `load_lens` BEST_camera.json -> lens-14
+- 77.5: `describe_lens` lens-14
+
+The run ended at 77.9 minutes with [the agent's report](agent-report.md).

@@ -44,23 +44,19 @@ TOLS = [
 SPOT = {"type": "rms_spot_size", "Hx": 0, "Hy": 1}
 WAVE = {"type": "rms_wavefront", "Hx": 0, "Hy": 1}
 MISSES = (
-    "with rays aimed at the real stop instead of the paraxial pupil (the default). "
-    "The changes found here use the default rays and can be too large or too small."
+    "with rays aimed at the real stop instead of the paraxial pupil. The changes "
+    "found here use the paraxial rays and can be too large or too small."
 )
 
 
-def _cure(mode):
-    text = (
-        "For the real stop call set_system with only handle and ray_aiming "
-        f'"{mode}", then this tool again'
-    )
-    return text + (
-        "; it takes about 3 to 5 times as long." if mode == "iterative" else "."
-    )
+CURE = (
+    "For the real stop call set_system with only handle and ray_aiming "
+    '"robust", then this tool again.'
+)
 
 
-def _warning(*parts, mode="iterative"):
-    return " ".join(["ray_aiming:", *parts, _cure(mode), "Tell the user."])
+def _warning(*parts):
+    return " ".join(["ray_aiming:", *parts, CURE, "Tell the user."])
 
 
 def _moved(row, before, after, unit="waves", change=None):
@@ -84,9 +80,16 @@ def session(tmp_path):
     return DesignSession(tmp_path)
 
 
+def _load(session, **kwargs):
+    """Load a lens and set the paraxial aiming the warning is about."""
+    result = session.load_lens(**kwargs)
+    session._get(result["handle"]).ray_tracer.set_aiming("paraxial")
+    return result
+
+
 @pytest.fixture
 def cooke(session):
-    return session.load_lens(sample="CookeTriplet")["handle"]
+    return _load(session, sample="CookeTriplet")["handle"]
 
 
 def _sens(session, handle, operands=(SPOT,), **kwargs):
@@ -154,13 +157,13 @@ def test_cooke_is_told_its_spot_at_full_field(session, cooke):
 
 
 def test_a_lens_the_aiming_hardly_moves_is_silent(session):
-    handle = session.load_lens(sample="DoubleGauss")["handle"]
+    handle = _load(session, sample="DoubleGauss")["handle"]
     assert _sens(session, handle, [SPOT, WAVE])["warnings"] == []
 
 
 def test_a_diffraction_limited_nominal_is_said(session):
     """Mutation: the silence of evaluate for two diffraction-limited values."""
-    handle = session.load_lens(sample="ReverseTelephoto")["handle"]
+    handle = _load(session, sample="ReverseTelephoto")["handle"]
     lens = session._lenses[handle]
     before, after = (
         _own_value(lens, "rms_wavefront", aiming)
@@ -240,20 +243,20 @@ def test_a_row_without_a_first_value_is_passed_over(monkeypatch):
 def test_a_row_without_a_second_value_is_not_compared(monkeypatch):
     text = _said(monkeypatch, [10.0, 10.0], [20.0, None])
     assert text == _warning(
-        _moved(_row(0), 10.0, 20.0), _not_compared(_row(1)), mode="robust"
+        _moved(_row(0), 10.0, 20.0), _not_compared(_row(1))
     )
 
 
 def test_only_what_could_not_be_compared(monkeypatch):
     text = _said(monkeypatch, [10.0, 10.0], [None, None])
-    assert text == _warning(_not_compared(_row(0), _row(1)), mode="robust")
+    assert text == _warning(_not_compared(_row(0), _row(1)))
 
 
 @pytest.mark.parametrize(("count", "more"), [(5, ""), (7, "; and 2 more")])
 def test_five_rows_are_named_and_the_rest_counted(monkeypatch, count, more):
     text = _said(monkeypatch, [10.0] * count, [None] * count)
     rows = [_row(i) for i in range(5)]
-    assert text == _warning(_not_compared(*rows, more=more), mode="robust")
+    assert text == _warning(_not_compared(*rows, more=more))
 
 
 def test_a_spot_is_said_in_um_and_the_fields_with_4_digits(monkeypatch):
@@ -345,7 +348,7 @@ def test_without_a_focus_on_the_aimed_copy_no_row_is_compared(monkeypatch, how):
     lens = objectives.CookeTriplet()
     text = sess._tolerance_aiming_warning(lens, _ops(SPOT, WAVE), "quick_focus")
     rows = (_row(0, "rms_spot_size"), _row(1))
-    assert text == _warning(_not_compared(*rows), mode="robust")
+    assert text == _warning(_not_compared(*rows))
 
 
 # --- what cannot be done -----------------------------------------------------
@@ -370,7 +373,7 @@ def test_a_second_copy_that_cannot_be_aimed_compares_nothing(monkeypatch):
     lens = objectives.CookeTriplet()
     monkeypatch.setattr(RealRayTracer, "set_aiming", fail)
     text = sess._tolerance_aiming_warning(lens, _ops(SPOT, WAVE), "none")
-    assert text == _warning(_not_compared(_row(1)), mode="robust")
+    assert text == _warning(_not_compared(_row(1)))
 
 
 # --- the session's lens ------------------------------------------------------
@@ -586,7 +589,7 @@ def test_two_comparisons_of_one_name_are_named_once(session, cooke, monkeypatch)
 
 
 def _petzval_grade(session, *fields):
-    handle = session.load_lens(sample="PetzvalLens")["handle"]
+    handle = _load(session, sample="PetzvalLens")["handle"]
     spec = assess._system_from_lens(session._lenses[handle])
     system = {
         "aperture_type": spec.aperture_type,
@@ -642,7 +645,7 @@ def test_a_grade_does_not_advise_an_aiming_that_fails(
     else:
         assert FAILS not in said
         assert said.endswith(
-            f'{SET_IT} with only handle and ray_aiming "iterative". Tell the user.'
+            f'{SET_IT} with only handle and ray_aiming "robust". Tell the user.'
         )
 
 
@@ -690,12 +693,6 @@ def test_a_grade_without_real_aiming_still_advises_robust(session, cooke, monkey
 
 # --- the texts ---------------------------------------------------------------
 
-AIM_FIRST = (
-    "With the default ray aiming the rays need not fill the real stop, and the "
-    "pupil does not follow the decenters and tilts of a trial. Aim at the real "
-    'stop (set_system with ray_aiming "iterative") before tolerancing a fast or '
-    "wide lens."
-)
 NOT_LOOKED_AT = "it is not looked at after STOP or max_seconds"
 
 
@@ -711,9 +708,11 @@ def _flat(source):
     "tool",
     ["tolerance_sensitivity", "tolerance_monte_carlo", "tolerance_inverse"],
 )
-def test_each_tolerance_tool_says_to_aim_first(tool):
+def test_no_tolerance_tool_text_speaks_of_the_default_aiming(tool):
+    """Mutation: the paragraph on the default aiming left in."""
     text = _flat(getattr(DesignSession, tool))
-    assert AIM_FIRST in text
+    for gone in ("default ray aiming", "s per tolerance"):
+        assert gone not in text
     returns = text.split("Returns:")[1].split("Raises:")[0]
     assert "``warnings``" in returns and "``ray_aiming``" in returns
     assert NOT_LOOKED_AT in returns
@@ -737,11 +736,10 @@ def test_the_texts_name_the_not_compared_case(source):
     assert "misses off axis" not in text
 
 
-def test_the_skill_says_to_aim_before_tolerancing():
-    assert (
-        "Before tolerancing a fast or wide lens, aim its rays at the real stop"
-        in _flat(_SKILL / "SKILL.md")
-    )
+def test_the_skill_says_to_leave_real_aiming_on():
+    skill = _flat(_SKILL / "SKILL.md")
+    assert "Leave real ray aiming on." in skill
+    assert "aim its rays at the real stop" not in skill
     assert "set the aiming it names with `set_system`, if it names one," in _flat(
         _SKILL / "references" / "grading-and-acceptance.md"
     )

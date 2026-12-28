@@ -55,7 +55,9 @@ def _value(lens, hy=1.0, weights=None, rings=12):
 
 def test_evaluate_reads_12_rings_at_each_field(session):
     handle, lens = _load(session, "DoubleGauss")
-    # a clipping surface: here 6 and 12 rings differ in the second digit
+    # a clipping surface: here 6 and 12 rings differ in the second digit; with
+    # real aiming it loses the chief ray
+    lens.ray_tracer.set_aiming("paraxial")
     lens.surfaces[1].aperture = RadialAperture(r_max=14.0)
     result = session.evaluate(handle, [METRIC], fields=[0.0, 1.0])
     for row, hy in zip(result["rows"], (0.0, 1.0), strict=True):
@@ -195,6 +197,7 @@ _ONE_COLOR = {
 @pytest.mark.parametrize("sample", sorted(_ONE_COLOR))
 def test_the_one_color_metric_is_unchanged(session, sample):
     handle, lens = _load(session, sample)
+    lens.ray_tracer.set_aiming("paraxial")  # the aiming of the numbers above
     result = session.evaluate(handle, ["rms_wfe_waves"], fields=[0.0, 0.7, 1.0])
     values = [row["value"] for row in result["rows"]]
     assert values == pytest.approx(_ONE_COLOR[sample], abs=1e-9)
@@ -323,6 +326,7 @@ def test_a_fit_that_fails_costs_its_trial_alone(session, monkeypatch):
 
 def test_the_field_in_x_reaches_the_operand(session):
     handle, lens = _load(session)
+    lens.ray_tracer.set_aiming("paraxial")  # no solved aim: equal to 1e-12
     result = _sens(session, handle, [{**ALL, "Hx": 0.6, "Hy": 0.6}])
     expected = rms_wfe_polychromatic(lens, 0.6, 0.6, rings=6)
     assert result["nominal"] == [pytest.approx(expected, abs=1e-12)]

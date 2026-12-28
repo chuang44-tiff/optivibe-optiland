@@ -458,6 +458,7 @@ def test_the_record_of_a_zoom_and_its_positions(session, tmp_path):
     position 0 left out of the panel's table.
     """
     handle = _zoom(session)
+    session._get(handle).ray_tracer.set_aiming("robust")  # as load_lens leaves it
     result = session.optimize(
         handle, RADIUS_1, default_merit=SPOT, floors=None, maxiter=40
     )

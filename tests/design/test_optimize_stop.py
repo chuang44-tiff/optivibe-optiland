@@ -306,7 +306,7 @@ def test_a_start_that_cannot_be_put_back_ends_the_run_there(monkeypatch):
 def test_a_stopped_start_that_does_not_verify_is_not_a_pass(monkeypatch):
     """Mutation: a run with no step is kept without being judged."""
     report = SimpleNamespace(
-        verdict="fail", why="no", warnings=(), semi_diameters={}
+        verdict="fail", why="no", warnings=(), semi_diameters={}, checks=()
     )
     monkeypatch.setattr(opt, "verify_system", lambda *args, **kwargs: report)
     run = _stopped(monkeypatch)
@@ -358,7 +358,9 @@ def test_a_later_restore_that_fails_does_not_say_the_start_stands(monkeypatch):
         real(*args)
         return notes.pop(0)
 
-    report = SimpleNamespace(verdict="fail", why="no", warnings=(), semi_diameters={})
+    report = SimpleNamespace(
+        verdict="fail", why="no", warnings=(), semi_diameters={}, checks=()
+    )
     monkeypatch.setattr(opt, "_restore", restore)
     monkeypatch.setattr(opt, "verify_system", lambda *args, **kwargs: report)
     outcome = _stopped(monkeypatch).outcome

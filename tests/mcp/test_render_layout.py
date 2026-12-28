@@ -310,6 +310,8 @@ def test_a_held_torch_lens_gives_the_numpy_picture(numpy_sha, tmp_path):
         session = DesignSession(root)
         handle = session.new_lens()["handle"]
         session._lenses[handle] = samples.CookeTriplet()  # built on torch
+        # as load_lens gives the lens behind numpy_sha
+        session._lenses[handle].ray_tracer.set_aiming("robust")
         summary, _ = session.render_layout(handle)
         assert summary["png_sha256"] == numpy_sha
         assert be.get_backend() == "torch"

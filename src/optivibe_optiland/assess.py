@@ -700,7 +700,7 @@ class _Comparison:
         name: What the warning calls it.
         criterion: What is measured.
         value: The row's value; ``None`` for the spot behind an MTF row, whose
-            default value is measured on the copy.
+            paraxial value is measured on the copy.
     """
 
     name: str
@@ -811,7 +811,7 @@ def _compare_aimed(
     try:
         aimed = copy.deepcopy(lens)
         airy = _airy_radius_um(aimed)
-        # the default spots behind MTF rows are read before the copy is aimed
+        # the paraxial spots behind MTF rows are read before the copy is aimed
         befores = [
             design_metrics.measure(aimed, c.criterion, system).value
             if c.value is None
@@ -863,7 +863,7 @@ def _aiming_text(
         parts.append(
             f"{comparison.name} is {before:.3g}{unit}, but {after:.3g}{unit} "
             f"({100.0 * change:+.0f} %) with rays aimed at the real stop instead of "
-            "the paraxial pupil (the default)."
+            "the paraxial pupil."
         )
         parts.append(
             "The MTF is of the same beam and can move either way."
@@ -882,10 +882,9 @@ def _aiming_text(
             "Aiming at the real stop fails on this lens at some field; see real_aiming."
         )
     else:
-        mode = "robust" if missing else "iterative"
         parts.append(
             "To measure with the real stop, call set_system with only handle and "
-            f'ray_aiming "{mode}".'
+            'ray_aiming "robust".'
         )
     parts.append("Tell the user.")
     return "ray_aiming: " + " ".join(parts)

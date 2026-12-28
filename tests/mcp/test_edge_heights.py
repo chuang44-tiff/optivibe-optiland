@@ -229,8 +229,7 @@ def test_a_restored_lens_is_judged_at_the_heights_of_the_start(session, monkeypa
     assert result["restored"] is True, result["why"]
     assert _floor_notes(result)[1:] == [
         f"floor_violation: the gap after surface 1 is {value:.4g} mm, under its "
-        f"edge floor {floor:.4g} mm; run optimize again from here, or change the "
-        "floor"
+        f"edge floor {floor:.4g} mm; this is the lens from before the call"
     ]
 
 
@@ -356,6 +355,7 @@ def test_a_lens_without_inner_surfaces_does_not_raise(monkeypatch, answer, text)
 
 def _petzval(session):
     handle = session.load_lens(sample="PetzvalLens")["handle"]
+    session._get(handle).ray_tracer.set_aiming("paraxial")  # the notes are of it
     return handle, _f2(session, handle)
 
 

@@ -129,6 +129,7 @@ def test_only_the_ray_tracer_of_the_lens_changes(session, cooke, change):
 def test_the_new_mode_is_read_back_and_traced_with(session, cooke):
     own = session.load_lens(sample="CookeTriplet")["handle"]
     session._lenses[own].ray_tracer.set_aiming("iterative")
+    session._lenses[cooke].ray_tracer.set_aiming("paraxial")
     paraxial = _spot(session, cooke)
     result = session.set_system(cooke, ray_aiming="iterative")
     assert set(result) == {
@@ -366,12 +367,15 @@ def test_the_advice_of_the_warning_can_be_followed(tmp_path):
     session = DesignSession(tmp_path)
     handle = session.load_lens(sample="CookeTriplet")["handle"]
     session._lenses[handle] = lens
+    lens.ray_tracer.set_aiming("paraxial")  # the warning is of a paraxial lens
     session.save_lens(handle, "weight0.json")
     advice = "call set_system with only handle and ray_aiming "
 
     async def steps(client, call):
         loaded = await call("load_lens", path="weight0.json")
         handle = loaded.structured_content["handle"]
+        # load_lens turned real aiming on
+        await call("set_system", handle=handle, ray_aiming="paraxial")
 
         async def evaluate():
             result = await call(

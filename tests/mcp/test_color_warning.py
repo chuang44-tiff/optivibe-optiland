@@ -195,6 +195,7 @@ def _cheap(session, handle, **extra):
 
 def test_a_grown_lateral_color_is_the_last_warning(session):
     start = ReverseTelephoto()
+    start.ray_tracer.set_aiming("robust")  # as load_lens gives it
     handle, _, result = _per_color(session, "ReverseTelephoto")
     kept = session._get(handle)
     before, after = _spread(start), _spread(kept)

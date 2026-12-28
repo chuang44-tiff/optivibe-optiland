@@ -665,8 +665,7 @@ def test_a_restored_lens_under_its_edge_floor_is_reported(session, monkeypatch):
         " The optimizer may give up image quality for them. They are the floors you "
         "gave.",
         f"floor_violation: the gap after surface 1 is {value:.4g} mm, under its "
-        f"edge floor {floor:.4g} mm; run optimize again from here, or change the "
-        "floor"
+        f"edge floor {floor:.4g} mm; this is the lens from before the call"
     ]
 
 
@@ -686,7 +685,7 @@ def test_a_restored_lens_under_its_centre_floor_is_reported(session, monkeypatch
         " The optimizer may give up image quality for them. They are the floors you "
         "gave.",
         f"floor_violation: the gap after surface 1 is 4 mm, under its centre floor "
-        f"{floor:.4g} mm; run optimize again from here, or change the floor"
+        f"{floor:.4g} mm; this is the lens from before the call"
     ]
 
 
@@ -826,8 +825,7 @@ def test_a_restored_floor_is_judged_when_the_paraxial_update_fails(
         " The optimizer may give up image quality for them. They are the floors you "
         "gave.",
         f"floor_violation: the gap after surface 1 is {value:.4g} mm, under its "
-        f"edge floor {floor:.4g} mm; run optimize again from here, or change the "
-        "floor",
+        f"edge floor {floor:.4g} mm; this is the lens from before the call",
     ]
 
 

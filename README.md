@@ -14,6 +14,9 @@ It also:
 - designs zoom lenses, with a table of all configurations in the window
 - generates starting designs with `protolens` (optional, [one more command](INSTALL.md#using-it))
 
+The [demos](demos/README.md) show what an agent designs on its own from a written task: the task, its work, the
+lens it delivered, and how to run one yourself.
+
 It is an unofficial MCP server with a design skill. It works with the released Optiland from PyPI: no fork, no
 patch.
 
@@ -35,9 +38,10 @@ folder, and try:
 The first start downloads about 2 GB, so the first answer can take several minutes. If Claude stops waiting, ask
 again.
 
-Installing it and finding its tools is tested on Windows. Not tested yet: a Mac; the window opened by
-the assistant on a real screen (automatic tests on Windows only); the desktop app; a whole design in one
-conversation.
+Installing it and finding its tools is tested on Windows. The demos ran on Windows too, from a copy of this
+repository instead of the installed plugin. Not tested yet: a whole design with the installed plugin, or in a
+conversation with you; a Mac; the window opened by the assistant on a real screen (automatic tests on Windows
+only); the desktop app.
 
 [INSTALL.md](INSTALL.md) has the rest: the desktop app, Codex, OpenCode and other programs, help when the tools
 are missing, what it puts on your computer, and how to remove it.

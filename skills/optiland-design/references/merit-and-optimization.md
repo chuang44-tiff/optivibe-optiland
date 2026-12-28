@@ -411,12 +411,28 @@ it moved. On a zoom give one row per position, each with its `position` and the 
 height from that position's `first_order`.
 
 With fields by real image height the image height is given, so the row stands on the
-object (surface 0). At a near object only: at infinity, optimize with fields by angle
-and grade with the brief's.
+object (surface 0). At a near object only: at infinity, optimize with fields by paraxial
+image height, which has a row above, and grade with the brief's.
 
 A height from first-order data is off by some tenths of a percent when the image is not
 at the paraxial focus, so for a limit under about 1 % take the row only as a start. It
 holds the full field alone: read `distortion_pct` over the field with `evaluate`.
+
+### Fields by real image height
+
+Keep real ray aiming on for the whole design, also when runs take long: a lens optimized
+with paraxial aiming may not trace at full field.
+
+When runs with these fields take too long, optimize with the same heights as
+`paraxial_image_height`, which need no solving; that works for a zoom and a near object
+too. The real height then differs by the distortion, so before you grade put
+`real_image_height` back, run once more and verify. Each such `set_system` call needs
+`field_weights`, `wavelength_weights` and `vignetting` again: what is left out goes to
+its default.
+
+A distortion row follows the field type, as in the table above. With the object at
+infinity there is none for `real_image_height`: when the brief limits distortion, leave
+the last run out, or read `distortion_pct` with `evaluate` after it.
 
 ## When to change the form instead of optimizing harder
 

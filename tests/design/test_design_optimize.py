@@ -211,6 +211,7 @@ def test_refused_system_returns_refused_and_restores(monkeypatch):
     outcome = optimize_and_verify(problem, lens)
     assert outcome.verdict == "refused", outcome.why
     assert outcome.why.endswith("restored")
+    assert outcome.failed_checks == ()
     monkeypatch.undo()
     _assert_restored(lens, start)
 
@@ -498,6 +499,28 @@ def test_quality_before_is_kept_when_the_optimizer_raises(monkeypatch):
     outcome = optimize_and_verify(_problem(lens), lens, quality=lambda: 7.0)
     assert outcome.verdict == "fail" and "RuntimeError" in outcome.why
     assert outcome.quality_before == 7.0 and outcome.quality_after is None
+
+
+@pytest.mark.parametrize(
+    "end", ["worse", "not_finite", "raises", "after_run", "pass"]
+)
+def test_failed_checks_are_empty_without_a_report_that_fails(monkeypatch, end):
+    """Mutations: ``failed()`` or the field names a check by default."""
+    lens = _perturbed()
+    problem = _problem(lens, thickness_surfaces=(3,))
+    actions = {
+        "worse": lambda p: (lens.updater.set_thickness(4.0, 3), p.update_optics()),
+        "not_finite": lambda p: (
+            lens.updater.set_radius(3.0, 2),
+            p.update_optics(),
+        ),
+        "raises": lambda p: _boom(),
+    }
+    _patch(monkeypatch, actions.get(end, lambda p: None))
+    refuse = (lambda: "no") if end == "after_run" else None
+    outcome = optimize_and_verify(problem, lens, after_run=refuse)
+    assert outcome.verdict == ("pass" if end == "pass" else "fail"), outcome.why
+    assert outcome.failed_checks == ()
 
 
 @pytest.mark.parametrize("failing", [1, 2], ids=["before", "after"])

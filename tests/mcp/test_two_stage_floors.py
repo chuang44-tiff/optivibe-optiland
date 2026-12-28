@@ -442,13 +442,17 @@ def test_a_worse_image_with_floors_held_at_the_start_is_restored(
 def test_a_repaired_floor_stands_although_the_image_is_worse(
     session, monkeypatch, t3
 ):
-    """Mutations: only the image decides; "repaired" always."""
+    """Mutations: only the image decides; "repaired" always; a kept lens said to
+    be the one from before the call.
+    """
     handle = _start(session)
     _play(monkeypatch, _stage(_set(t3=t3, t6=WORSE)), _stage(kept=False))
     result = _run(session, handle)
     assert result["verdict"] == "pass"
     assert _gap(session._get(handle), 3) == pytest.approx(t3)
     broken = _said(result, "floor_violation")
+    # a kept lens is not the one from before the call
+    assert all("run optimize again from here" in text for text in broken)
     assert bool(broken) == (t3 < FLOOR["min_center_glass"])
     how = "less broken" if broken else "repaired"
     assert result["why"] == (
@@ -563,7 +567,13 @@ def test_none_stands_with_the_start_judged_at_its_own_heights(
     floors = {"min_edge_glass": 3.0}
     before = _floor_dict(session, handle)
     lens = Optic.from_dict(before)
-    expected = _floor_warnings_of(lens, floors)
+    expected = [
+        w.replace(
+            "; run optimize again from here, or change the floor",
+            "; this is the lens from before the call",
+        )
+        for w in _floor_warnings_of(lens, floors)
+    ]
     assert expected
 
     def thinner_edge_and_worse_image(lens):

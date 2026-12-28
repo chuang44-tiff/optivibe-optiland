@@ -515,6 +515,7 @@ def test_inverse_gives_a_failed_row_its_reason(session, monkeypatch):
 def test_the_warning_compares_and_names_all_colors(session, monkeypatch):
     """Mutations: not named; not in um; only one color compared."""
     handle, lens = _load(session, "CookeTriplet")
+    session._get(handle).ray_tracer.set_aiming("paraxial")  # the warning is of it
     values = []
     original = tolerance.nominal_values
 
@@ -541,6 +542,7 @@ def test_the_warning_compares_and_names_all_colors(session, monkeypatch):
 def test_the_other_operands_are_named_as_before(session, row):
     """Mutation: "all colors" at an rms_wavefront or a spot of one color."""
     handle, _ = _load(session)
+    session._get(handle).ray_tracer.set_aiming("paraxial")  # the warning is of it
     result = _sens(session, handle, [row], compensator="none")
     (warning,) = result["warnings"]
     assert f"operands[0] ({row['type']} at 0, 1)" in warning
@@ -650,13 +652,9 @@ def test_each_tool_says_what_all_colors_do_for_a_spot(tool):
         assert part in text, part
 
 
-def test_the_time_of_inverse_has_no_number_for_the_spot():
+def test_the_time_of_inverse_has_no_number():
     text = " ".join(inspect.getdoc(DesignSession.tolerance_inverse).split())
-    assert "take longer, about 1.5 s" not in text
-    assert (
-        "rms_wavefront about 1.5 s per tolerance with 2 of them, and rms_spot_size "
-        "longer than in one color." in text
-    )
+    assert "s per tolerance" not in text
 
 
 # --- PyTorch ---------------------------------------------------------------------

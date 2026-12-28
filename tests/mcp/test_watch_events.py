@@ -1961,3 +1961,42 @@ def test_a_lens_event_of_a_plain_lens_has_no_zoom_key(tmp_path):
     finally:
         session.close()
         viewer.close()
+
+
+@pytest.mark.parametrize("mode", ["robust", "paraxial"])
+def test_a_step_carries_the_lens_s_own_aiming(tmp_path, monkeypatch, mode):
+    """A run may hold another aiming while a step is read; the window gets the
+    config the lens had when the observer was made.
+
+    Mutations: the step carries what the lens holds at that moment; it always
+    says one mode; the whole ``ray_tracer`` dict is replaced.
+    """
+    session, viewer = _linked(tmp_path)
+    try:
+        handle = session.new_lens()["handle"]
+        _await(viewer, "new_lens")
+        _settle(viewer)
+        viewer.reset()
+        lens = session._get(handle)
+        lens.ray_tracer.set_aiming(mode, max_iter=7)
+        own = dict(lens.ray_tracer.ray_aiming_config)
+        write = lens.to_dict
+
+        def with_a_sibling():
+            data = write()
+            data["ray_tracer"]["sibling"] = 1
+            return data
+
+        monkeypatch.setattr(lens, "to_dict", with_a_sibling)
+        start = json.loads(_wire(lens))
+        observer = session_module._StepObserver(
+            session._watch, _Merit(1.0), lens, handle
+        )
+        lens.ray_tracer.set_aiming("iterative")
+        observer.on_step(None)
+        (event,) = viewer.wait_for_count(1, timeout=TIMEOUT)
+        assert event["optic"] == start
+        assert Optic.from_dict(event["optic"]).ray_tracer.ray_aiming_config == own
+    finally:
+        session.close()
+        viewer.close()

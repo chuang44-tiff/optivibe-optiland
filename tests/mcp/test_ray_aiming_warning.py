@@ -40,14 +40,14 @@ AIRY = 1.22 * 0.55 * 5.0  # um, the Cooke triplet with its F-number set to 5
 WFE_METRICS = ["rms_wfe_waves", "rms_wfe_poly_waves"]
 
 
-def _cure(mode):
+def _cure(mode="robust"):
     return (
         "To measure with the real stop, call set_system with only handle and "
         f'ray_aiming "{mode}".'
     )
 
 
-def _warning(*parts, mode="iterative"):
+def _warning(*parts, mode="robust"):
     return " ".join(["ray_aiming:", *parts, _cure(mode), "Tell the user."])
 
 
@@ -55,7 +55,7 @@ def _moved(name, before, after, unit="um", tail=SAME_RAYS):
     return (
         f"{name} is {before:.3g} {unit}, but {after:.3g} {unit} "
         f"({100 * (after - before) / before:+.0f} %) with rays aimed at the real "
-        f"stop instead of the paraxial pupil (the default). {tail}"
+        f"stop instead of the paraxial pupil. {tail}"
     )
 
 
@@ -72,9 +72,16 @@ def session(tmp_path):
     return DesignSession(tmp_path)
 
 
+def _load(session, **kwargs):
+    """Load a lens and set the paraxial aiming the warning is about."""
+    result = session.load_lens(**kwargs)
+    session._get(result["handle"]).ray_tracer.set_aiming("paraxial")
+    return result
+
+
 @pytest.fixture
 def cooke(session):
-    return session.load_lens(sample="CookeTriplet")["handle"]
+    return _load(session, sample="CookeTriplet")["handle"]
 
 
 def _readings(monkeypatch, table=(), unreliable=()):
@@ -177,13 +184,13 @@ def test_cooke_spot_says_the_field_that_moves_most(session, cooke):
 
 
 def test_a_lens_the_aiming_hardly_moves_is_silent(session):
-    handle = session.load_lens(sample="DoubleGauss")["handle"]
+    handle = _load(session, sample="DoubleGauss")["handle"]
     result = session.evaluate(handle, ["rms_spot_um"], fields=[0.0, 0.7, 1.0])
     assert result["warnings"] == []
 
 
 def test_a_diffraction_limited_wavefront_is_silent_on_a_real_lens(session):
-    handle = session.load_lens(sample="ReverseTelephoto")["handle"]
+    handle = _load(session, sample="ReverseTelephoto")["handle"]
     result = session.evaluate(handle, ["rms_wfe_poly_waves"], fields=[1.0])
     before, after = _real(session._lenses[handle], "rms_wfe_poly_waves", 1.0)
     assert after / before > 1.05 and after < 0.07  # only the 0.07 rule is left
@@ -491,7 +498,7 @@ def test_grade_spot_row_without_a_value_does_not_stand_in(
 
 
 def test_petzval_judges_the_fields_that_converge(session):
-    handle = session.load_lens(sample="PetzvalLens")["handle"]
+    handle = _load(session, sample="PetzvalLens")["handle"]
     result = session.evaluate(handle, ["rms_spot_um"], fields=[0.0, 0.7])
     pairs = {
         row["field"]: _real(session._lenses[handle], "rms_spot_um", row["field"])

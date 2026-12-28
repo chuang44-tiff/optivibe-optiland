@@ -33,12 +33,15 @@ import pytest
 import optiland.backend as be
 from optiland import operand_registry
 from optiland.paraxial import Paraxial
+from optiland.samples.objectives import WideAngle100FOV
 
 pytest.importorskip("mcp")
 
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError  # noqa: E402
 from optiland.optimization import OptimizationProblem  # noqa: E402
+from optivibe_optiland import session as ses  # noqa: E402
 from optivibe_optiland.design import numpy_backend  # noqa: E402
+from optivibe_optiland.design import optimize as opt  # noqa: E402
 from optivibe_optiland.design.optimize import _WallClock  # noqa: E402
 from optivibe_optiland.refusals import FIX, Refusal  # noqa: E402
 from optivibe_optiland.server import _MINUTES_NOTES, create_server  # noqa: E402
@@ -341,6 +344,7 @@ def test_a_lens_that_stops_verifying_is_not_kept(session, rough, monkeypatch):
         verdict = "fail"
         why = "forced: the image is gone"
         warnings = ()
+        checks = ()
 
     _stub_run(monkeypatch)
     monkeypatch.setattr(opt, "verify_system", lambda lens: _Report())
@@ -1233,3 +1237,50 @@ def test_the_mcp_layer_turns_a_refusal_into_a_tool_error(tmp_path):
     refused = asyncio.run(call())
     assert not isinstance(refused, UnexpectedToolError)
     assert "[unknown_handle]" in str(refused)
+
+
+def test_the_merit_after_is_the_robust_merit_of_the_lens_kept(tmp_path, monkeypatch):
+    """A real run of a robust wide angle lens. The two aimings differ in the
+    merit's last digits, so a merit read with iterative aiming is told apart.
+
+    Mutations: never switched; the merit after the run is read before the
+    aiming is put back.
+    """
+    session = DesignSession(tmp_path)
+    lens = WideAngle100FOV()
+    radius = float(np.ravel(lens.surfaces[1].geometry.radius)[0])
+    lens.updater.set_radius(radius * 1.02, 1)
+    lens.ray_tracer.set_aiming("robust")
+    handle = session._store(lens)["handle"]
+    seen = {}
+    real = ses.optimize_and_verify
+    real_minimize = opt.minimize
+
+    def spy(problem, lens, optimizer, **kwargs):
+        seen.update(problem=problem, lens=lens)
+        return real(problem, lens, optimizer, **kwargs)
+
+    def minimize(problem, method, **kwargs):
+        seen["mode"] = seen["lens"].ray_tracer.ray_aiming_config["mode"]
+        return real_minimize(problem, method, **kwargs)
+
+    monkeypatch.setattr(ses, "optimize_and_verify", spy)
+    monkeypatch.setattr(opt, "minimize", minimize)
+    answer = session.optimize(
+        handle,
+        [{"type": "radius", "surface": 1}],
+        default_merit={"kind": "spot"},
+        floors=None,
+        maxiter=15,
+    )
+
+    assert answer["verdict"] == "pass", answer["why"]
+    assert seen["mode"] == "iterative"
+    kept = session._get(handle)
+    assert kept.ray_tracer.ray_aiming_config["mode"] == "robust"
+    assert kept is seen["lens"]  # the run's copy, so the problem reads it
+    robust = _scalar(seen["problem"].sum_squared())
+    assert answer["merit_after"] == pytest.approx(robust, rel=1e-10, abs=0)
+    kept.ray_tracer.set_aiming("iterative")
+    iterative = _scalar(seen["problem"].sum_squared())
+    assert iterative != pytest.approx(robust, rel=1e-8, abs=0)

@@ -179,6 +179,12 @@ def session(tmp_path):
     made.close()
 
 
+def _rest(warns: list[str]) -> list[str]:
+    """The warnings after the one for the aiming load_lens turns on."""
+    assert warns[0] == ses._AIMING_ON
+    return warns[1:]
+
+
 def _write(tmp_path, data, name="x.json") -> str:
     (tmp_path / name).write_text(json.dumps(data, default=float), encoding="utf-8")
     return name
@@ -220,13 +226,14 @@ def test_the_lens_keeps_its_values_without_its_links(session, tmp_path, name):
     surface 1 not taken off; a decenter treated like a tilt."""
     saved = CASES[name]()
     path = _file(tmp_path, saved)
+    saved.ray_tracer.set_aiming("robust")  # what load_lens adds, for the rays
 
     answer = session.load_lens(path=path)
     lens = session._get(answer["handle"])
 
     assert set(answer) == {"handle", "num_surfaces", "warnings"}
     assert answer["num_surfaces"] == len(saved.surfaces)
-    assert answer["warnings"][0].startswith("links_fixed: ")
+    assert _rest(answer["warnings"])[0].startswith("links_fixed: ")
     assert _bare(lens)
     assert _value(lens.surfaces[1].geometry.cs.z) == 0.0
     z = [_value(s.geometry.cs.z) for s in lens.surfaces]
@@ -483,7 +490,7 @@ def test_ten_links_give_eight_texts_and_the_warning_is_first(
     path = _write(tmp_path, data)
     monkeypatch.setattr(ses, "_loose_glass_warnings", lambda lens: ["other"])
 
-    warns = session.load_lens(path=path)["warnings"]
+    warns = _rest(session.load_lens(path=path)["warnings"])
 
     one = "surface 6 copies the radius of surface 1"
     listed = "; ".join([one] + [f"{one} plus {n}" for n in range(1, 8)])
@@ -501,7 +508,7 @@ def test_eight_links_give_no_more(session, tmp_path):
     data["pickups"] = data["pickups"] * 8
     path = _write(tmp_path, data)
 
-    warning = session.load_lens(path=path)["warnings"][0]
+    warning = _rest(session.load_lens(path=path)["warnings"])[0]
 
     assert " more." not in warning
     assert warning.count("copies the radius") == 8
@@ -536,7 +543,7 @@ def test_a_zmx_with_a_pickup_comes_in_without_it(session, tmp_path):
 
     assert _bare(session._get(answer["handle"]))
     assert set(answer) == {"handle", "num_surfaces", "warnings"}
-    assert answer["warnings"][0].startswith(
+    assert _rest(answer["warnings"])[0].startswith(
         "links_fixed: surface 6 copies the radius of surface 1. These links"
     )
 
@@ -569,7 +576,7 @@ def test_a_sample_with_links_comes_in_without_them(session, monkeypatch):
     answer = session.load_lens(sample="CookeTriplet")
 
     assert _bare(session._get(answer["handle"]))
-    assert answer["warnings"][0] == (
+    assert _rest(answer["warnings"])[0] == (
         "links_fixed: surface 6 copies the radius of surface 1. These links are "
         "taken off here and every value stays as it is in the sample, so a later "
         "edit or optimize does not move the linked values along. The sample itself "
@@ -1012,9 +1019,10 @@ def test_a_file_without_links_is_read_as_today(session, tmp_path):
     answer = session.load_lens(path=path)
     lens = session._get(answer["handle"])
     today = load_optiland_file(str(tmp_path / path))
+    today.ray_tracer.set_aiming("robust")  # what load_lens adds
 
     assert set(answer) == {"handle", "num_surfaces", "warnings"}
-    assert answer["warnings"] == []
+    assert _rest(answer["warnings"]) == []
     assert _state(lens) == _state(today)
     assert _value(lens.surfaces[1].geometry.cs.z) == 10.0
     assert json.dumps(lens.to_dict(), default=float) == json.dumps(

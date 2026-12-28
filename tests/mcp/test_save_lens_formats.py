@@ -247,6 +247,7 @@ def test_python_warnings_are_reported_every_time(session, monkeypatch):
 
 def test_warnings_are_reported_under_error_filter(session, monkeypatch):
     handle = session.load_lens(sample="CookeTriplet")["handle"]
+    session.set_system(handle, ray_aiming="paraxial")  # no aiming warning
 
     def fake(optic, path):
         open(path, "w").close()
@@ -260,6 +261,7 @@ def test_warnings_are_reported_under_error_filter(session, monkeypatch):
 
 def test_long_warnings_are_cut_then_deduplicated(session, monkeypatch):
     handle = session.load_lens(sample="CookeTriplet")["handle"]
+    session.set_system(handle, ray_aiming="paraxial")  # no aiming warning
 
     def fake(optic, path):
         open(path, "w").close()

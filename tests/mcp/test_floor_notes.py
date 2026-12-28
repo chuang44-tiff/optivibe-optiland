@@ -494,6 +494,8 @@ def test_a_ramp_says_the_start_once_and_no_quality(
     session, monkeypatch, target, accepted
 ):
     handle = _cooke(session)
+    # the steps' checks are calibrated at paraxial aiming
+    session._get(handle).ray_tracer.set_aiming("paraxial")
     # the ramp's start is judged against the full shares
     with monkeypatch.context() as patch:
         patch.setattr(session, "_full_floors", True)
