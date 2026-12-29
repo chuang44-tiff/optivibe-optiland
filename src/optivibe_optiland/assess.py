@@ -52,19 +52,25 @@ if TYPE_CHECKING:
     from optivibe_optiland.design.grade import GradeRow
     from optivibe_optiland.design.result import SystemReport
 
-_MAX_METRICS = 13
+_MAX_METRICS = 17
 _MAX_FIELDS = 12
 _MAX_FREQUENCIES = 8
 _MTF_METRIC = "mtf_poly"
-_EDGE_METRIC = "min_edge_glass_mm"
-# the warnings of a system check that bear on the glass edges
-_EDGE_WARNINGS = ("real_aiming:", "edge_rim:")
+_EDGE_GLASS_METRIC = "min_edge_glass_mm"
+_EDGE_AIR_METRIC = "min_edge_air_mm"
 _SPOT_METRIC = "rms_spot_um"
 _WFE_METRIC = "rms_wfe_waves"
 # The metrics measured once more with real aiming; a change over the limit is
-# said, unless both values are diffraction limited.
+# said, unless both values are diffraction limited (angles: under half a degree).
 _FNO_METRIC = "working_fno"
-_AIMED_METRICS = (_SPOT_METRIC, _WFE_METRIC, "rms_wfe_poly_waves", _FNO_METRIC)
+_ANGLE_METRIC = "chief_ray_angle_deg"
+_AIMED_METRICS = (
+    _SPOT_METRIC,
+    _WFE_METRIC,
+    "rms_wfe_poly_waves",
+    _FNO_METRIC,
+    _ANGLE_METRIC,
+)
 _PARAXIAL_FNO = (
     "paraxial_fno: this F/# is focal length over entrance pupil, not the working "
     "F/#, which differs at a finite object distance; working_fno gives the working "
@@ -72,6 +78,7 @@ _PARAXIAL_FNO = (
 )
 _MAX_AIMING_CHANGE = 0.05
 _DIFFRACTION_WFE_WAVES = 0.07
+_NORMAL_INCIDENCE_DEG = 0.5  # two chief-ray angles under it are not compared
 _MAX_NOT_COMPARED = 5
 # The code a row carries when the helpers refused to stand behind a number, and
 # said why in ``why``: it has no value, except a graded MTF row that is
@@ -110,6 +117,9 @@ _METRIC_UNITS: dict[str, str] = {
     "bfd_mm": "mm",
     "total_track_mm": "mm",
     "min_edge_glass_mm": "mm",
+    "min_center_glass_mm": "mm",
+    "min_center_air_mm": "mm",
+    "min_edge_air_mm": "mm",
     "fno": "1",
     "working_fno": "1",
     "mtf_poly": "1",
@@ -119,6 +129,7 @@ _METRIC_UNITS: dict[str, str] = {
     "rms_wfe_waves": "waves",
     "rms_wfe_poly_waves": "waves",
     "distortion_pct": "%",
+    "chief_ray_angle_deg": "deg",
 }
 
 
@@ -487,7 +498,7 @@ def _check_metrics(metrics: Any) -> list[str]:
         The names, in the order given.
 
     Raises:
-        ValueError: ``[bad_input]`` when it is not a list of 1 to 13 strings (a
+        ValueError: ``[bad_input]`` when it is not a list of 1 to 17 strings (a
             bare string is one of those), and ``[unknown_name]`` with the whole
             valid set for a name outside ``criteria.METRICS``.
     """
@@ -728,8 +739,8 @@ def _aiming_comparisons(
 ) -> list[_Comparison]:
     """List what to compare, each question once, in row order.
 
-    A spot, wavefront or ``working_fno`` row with a value is compared itself. An
-    MTF row with a
+    A spot, wavefront, ``working_fno`` or chief-ray angle row with a value is
+    compared itself. An MTF row with a
     value is compared by the RMS spot at its field (without a field, at every
     field of the grid), unless a spot row of the call answers for that field.
 
@@ -832,10 +843,12 @@ def _compare_aimed(
             continue
         if before == 0 or abs(after - before) <= _MAX_AIMING_CHANGE * abs(before):
             continue
-        spot = comparison.criterion.metric == _SPOT_METRIC
-        limit = airy if spot else _DIFFRACTION_WFE_WAVES
-        if comparison.criterion.metric == _FNO_METRIC:
-            limit = 0.0  # no diffraction limit silences an F-number
+        limits = {
+            _SPOT_METRIC: airy,
+            _FNO_METRIC: 0.0,  # no diffraction limit silences an F-number
+            _ANGLE_METRIC: _NORMAL_INCIDENCE_DEG,
+        }
+        limit = limits.get(comparison.criterion.metric, _DIFFRACTION_WFE_WAVES)
         if before < limit and after < limit:
             continue
         change = (after - before) / before
@@ -899,11 +912,12 @@ def _aiming_warning(
     """Say when aiming the rays at the real stop changes what was measured.
 
     With paraxial aiming the rays of a field need not fill the stop. Spot,
-    wavefront and ``working_fno`` rows are measured once more on a copy with
-    iterative aiming, an MTF row by the RMS spot at its field; a change over 5 %
-    is said, unless both values are diffraction limited (spots under the Airy
-    radius, wavefronts under 0.07 waves; never an F-number). Nothing is copied
-    for a lens that aims already.
+    wavefront, ``working_fno`` and chief-ray angle rows are measured once more on
+    a copy with iterative aiming, an MTF row by the RMS spot at its field; a
+    change over 5 % is said, unless both values are diffraction limited (spots
+    under the Airy radius, wavefronts under 0.07 waves; never an F-number) or
+    both angles are under 0.5 degrees. Nothing is copied for a lens that aims
+    already.
 
     Known limits: a diffraction-limited spot is silent, also when its MTF moves,
     and distortion, lateral color and illumination alone are not compared.
@@ -914,7 +928,7 @@ def _aiming_warning(
         rows: ``(criterion, value, criterion id)`` per row; the id is ``None``
             in evaluate.
         real_aiming: In grade whether the system check carries ``real_aiming``;
-            in evaluate True when the check that ``min_edge_glass_mm`` made
+            in evaluate True when the check that an edge metric made
             carries it, else ``None``. With it, and comparisons without a value,
             no aiming is advised.
 
@@ -933,6 +947,25 @@ def _aiming_warning(
             return _aiming_text(*found, real_aiming)
     except Exception:  # noqa: BLE001 - a lost warning never fails the call
         return None
+
+
+def needs_trace(lens: Optic, names: list[str]) -> bool:
+    """True if these metrics make ``evaluate`` check the system.
+
+    A folded lens is refused by the metrics themselves, without a trace, and so
+    is ``min_edge_air_mm`` on a lens with a reflective surface.
+
+    Args:
+        lens: The lens to measure.
+        names: The metric names asked.
+
+    Returns:
+        Whether an edge metric has to trace the lens.
+    """
+    edges = _EDGE_GLASS_METRIC in names or (
+        _EDGE_AIR_METRIC in names and not design_verify._reflective(lens)
+    )
+    return edges and fold_note(lens) is None
 
 
 def check_evaluate(
@@ -992,32 +1025,35 @@ def evaluate_result(
 
     Args:
         lens: The lens to measure. It is not modified.
-        metrics: 1 to 13 names from ``criteria.METRICS``.
+        metrics: 1 to 17 names from ``criteria.METRICS``.
         fields: Field fractions in [0, 1], 1 to 12 of them; ``None`` measures
             the lens's own field fractions.
         frequencies: Spatial frequencies in lp/mm, 1 to 8 of them, greater than
             0. Required when ``metrics`` names ``mtf_poly``; ignored by the
             other metrics of the same call.
         at_least: Semi-diameters the surfaces have at the least, as
-            ``verify_system`` takes them; only ``min_edge_glass_mm`` uses them.
+            ``verify_system`` takes them; only ``min_edge_glass_mm`` and
+            ``min_edge_air_mm`` use them.
         beams: The traced rays of this lens, as ``verify_system`` takes them.
 
     Returns:
         The ``system`` the metrics were measured against, the ``rows`` and
-        ``warnings``: when ``min_edge_glass_mm`` is asked of a lens that is not
-        folded, the ``edge_rim`` and ``real_aiming`` ones of its system check, then
-        one per ``mtf_poly`` row whose value lateral color or a
-        blur too wide for its PSF window makes unreliable, in row order, then at
-        most one ``ray_aiming`` warning, when rays aimed at the real stop change
-        a spot, a wavefront, ``working_fno`` or the spot behind an MTF, or when one
-        of them is "Not compared" because iterative aiming gave no value, then one
+        ``warnings``: when ``min_edge_glass_mm`` or ``min_edge_air_mm`` is asked
+        of a lens that is not folded (for the air edge alone also with no
+        reflective surface), the ``real_aiming`` one of its system check, and
+        with the glass edge its ``edge_rim`` ones, then one per ``mtf_poly``
+        row whose value lateral color or a blur too wide for its PSF window makes
+        unreliable, in row order, then at most one ``ray_aiming`` warning, when
+        rays aimed at the real stop change a spot, a wavefront, ``working_fno``,
+        a chief-ray angle or the spot behind an MTF, or when one of them is "Not
+        compared" because iterative aiming gave no value, then one
         ``paraxial_fno`` warning when ``fno`` is asked of a lens with a finite
         object; else empty. On a zoom, ``session.evaluate`` adds
         ``largest_semi_diameters`` and a ``zoom_sizes`` warning.
 
     Raises:
         ValueError: ``[bad_input]`` for a metric list that is not a list of 1 to
-            13 strings, for ``mtf_poly`` without frequencies, and for a
+            17 strings, for ``mtf_poly`` without frequencies, and for a
             ``fields`` or ``frequencies`` argument that is not a list of
             numbers; ``[unknown_name]`` for a metric outside
             ``criteria.METRICS``; ``[out_of_range]`` for a list of the wrong
@@ -1031,10 +1067,13 @@ def evaluate_result(
     warnings = []
     report = None
     real_aiming = None
-    # a folded lens is refused by the metric itself, without a trace
-    if _EDGE_METRIC in names and fold_note(lens) is None:
+    if needs_trace(lens, names):
         report = design_verify.verify_system(lens, None, at_least, beams)
-        warnings = [n for n in report.warnings if n.startswith(_EDGE_WARNINGS)]
+        # the flat rims bear on the glass edges alone
+        bearing = ("real_aiming:",)
+        if _EDGE_GLASS_METRIC in names:
+            bearing += ("edge_rim:",)
+        warnings = [n for n in report.warnings if n.startswith(bearing)]
         if any(n.startswith("real_aiming:") for n in warnings):
             real_aiming = True
     asked = []  # (criterion, value, None) per row, for the aiming comparison
@@ -1129,8 +1168,8 @@ def grade_result(
         one row per criterion and ``warnings``: one per row not graded because
         its MTF is unreliable, in row order, then at most one ``ray_aiming``
         warning, when rays aimed at the real stop change a spot, a wavefront,
-        ``working_fno`` or the spot behind an MTF, or when one of them is "Not
-        compared" because iterative aiming gave no value, then one
+        ``working_fno``, a chief-ray angle or the spot behind an MTF, or when one of
+        them is "Not compared" because iterative aiming gave no value, then one
         ``paraxial_fno`` warning when
         the lens has a finite object, the system check passed, and a graded row
         measures ``fno`` or the file's ``aperture_type`` is FNO; else empty.

@@ -7907,15 +7907,22 @@ class DesignSession(LensSession):
         the primary wavelength, also once; ``min_edge_glass_mm`` is traced, not
         paraxial, also once: the smallest edge thickness of all glasses, as
         ``verify_lens`` reads it, the mounting rim not included.
+        ``min_center_glass_mm`` (all glasses), ``min_center_air_mm`` and
+        ``min_edge_air_mm`` (air between two elements, a stop inside summed; the
+        edge at the smaller of their two beams, as ``verify_lens``) come once
+        each; only axis and edge are read, not an air space that is smallest in
+        between.
         ``rms_spot_um`` (all colors),
         ``rms_wfe_waves``, ``rms_wfe_poly_waves``, ``distortion_pct``,
-        ``lateral_color_um`` and ``relative_illumination`` are measured once per
-        field fraction;
+        ``lateral_color_um``, ``relative_illumination`` and
+        ``chief_ray_angle_deg`` are measured once per field fraction;
         ``mtf_poly`` once per field fraction and per frequency. ``rms_wfe_waves``
         sees one color and does not see lateral color; a limit called
         polychromatic needs ``rms_wfe_poly_waves``, all wavelengths together with
         the lens's weights, which is what Zemax gives for RWCE with all
-        wavelengths. ``rms_spot_um`` and ``rms_wfe_waves`` count every part of the
+        wavelengths. ``chief_ray_angle_deg`` is the angle between the chief ray and
+        the normal of the image surface, at the primary wavelength.
+        ``rms_spot_um`` and ``rms_wfe_waves`` count every part of the
         pupil by its area (Gaussian quadrature). The lens is its own system: its
         aperture, fields, object distance, wavelengths and primary are read from it,
         so a lens you
@@ -7930,12 +7937,13 @@ class DesignSession(LensSession):
 
         Args:
             handle: A handle returned by load_lens or new_lens.
-            metrics: 1 to 13 metric names, from ``efl_mm``, ``bfd_mm``,
+            metrics: 1 to 17 metric names, from ``efl_mm``, ``bfd_mm``,
                 ``total_track_mm``, ``fno``, ``working_fno``,
-                ``min_edge_glass_mm``,
+                ``min_edge_glass_mm``, ``min_center_glass_mm``,
+                ``min_center_air_mm``, ``min_edge_air_mm``,
                 ``rms_spot_um``, ``rms_wfe_waves``, ``rms_wfe_poly_waves``,
-                ``mtf_poly``, ``distortion_pct``, ``lateral_color_um`` and
-                ``relative_illumination``.
+                ``mtf_poly``, ``distortion_pct``, ``lateral_color_um``,
+                ``relative_illumination`` and ``chief_ray_angle_deg``.
             fields: Field fractions in [0, 1], 1 to 12 of them. Omit to measure
                 the lens's own field fractions.
             frequencies: Spatial frequencies in line pairs per mm, 1 to 8 of
@@ -7953,17 +7961,18 @@ class DesignSession(LensSession):
             and ``warnings``, empty unless lateral color, or a blur too wide
             for the PSF window, makes an ``mtf_poly`` value unreliable, ray
             aiming matters, ``fno`` is asked of a lens with a finite object, or
-            ``min_edge_glass_mm`` brings an ``edge_rim``, ``real_aiming`` or
-            ``zoom_sizes`` one, as in ``verify_lens``. With that metric a zoom
+            ``min_edge_glass_mm`` or ``min_edge_air_mm`` brings a ``real_aiming``
+            or ``zoom_sizes`` one, or with the glass edge an ``edge_rim`` one, as in
+            ``verify_lens``. With either metric a zoom
             has ``largest_semi_diameters`` too, and its edges are judged with
             them. The ``basis`` of an unreliable row says so too, and
             each has one warning. One ``ray_aiming`` warning says when rays
             aimed at the real stop instead of the paraxial pupil
-            move a spot, a wavefront, ``working_fno`` or the spot behind an MTF by
-            more than 5 %, and names what was "Not compared" because iterative
-            aiming gave no value; values stay as measured. One ``paraxial_fno``
-            warning when ``fno`` is asked of a lens with a finite object. Tell the
-            user every warning.
+            move a spot, a wavefront, ``working_fno``, a chief-ray angle or the spot
+            behind an MTF by more than 5 %, and names what was "Not compared" because
+            iterative aiming gave no value; values stay as measured. One
+            ``paraxial_fno`` warning when ``fno`` is asked of a lens with a finite
+            object. Tell the user every warning.
 
         Raises:
             ValueError: ``[bad_input]`` for a metric list or an argument that is
@@ -7978,7 +7987,7 @@ class DesignSession(LensSession):
             traced = None
             if where is not None:
                 names = assess.check_evaluate(lens, metrics, fields, frequencies)[0]
-                if "min_edge_glass_mm" in names and fold_note(lens) is None:
+                if assess.needs_trace(lens, names):
                     traced = self._zoom_sizes(handle)
             if traced is None:
                 result = assess.evaluate_result(lens, metrics, fields, frequencies)
@@ -8040,8 +8049,9 @@ class DesignSession(LensSession):
             position: On a zoom lens, the position to grade; null is position 0,
                 and the answer then has ``position`` (``index`` and ``name``).
 
-        A ``min_edge_glass_mm`` row (comparator "ge") holds a floor on the edge
-        of every glass with the numbers of verify_lens's edge checks, which
+        A ``min_edge_glass_mm`` or ``min_edge_air_mm`` row (comparator "ge")
+        holds a floor on the edge of every glass, or of the air between every two
+        elements, with the numbers of verify_lens's edge checks, which
         themselves fail only at 0; a mounting rim is not included.
 
         Returns:
@@ -8057,9 +8067,9 @@ class DesignSession(LensSession):
             ``why`` and the overall ``why`` say so, and it has one warning, to be
             told to the user. One ``ray_aiming`` warning says when rays aimed at
             the real stop instead of the paraxial pupil move a
-            spot, a wavefront, ``working_fno`` or the spot behind an MTF by more
-            than 5 %, and names what was "Not compared" because iterative aiming
-            gave no value; values and verdicts stay as they are. One
+            spot, a wavefront, ``working_fno``, a chief-ray angle or the spot
+            behind an MTF by more than 5 %, and names what was "Not compared" because
+            iterative aiming gave no value; values and verdicts stay as they are. One
             ``paraxial_fno`` warning when the lens has a finite object, the system
             check passed, and a graded row measures ``fno`` or the file's
             ``aperture_type`` is FNO; tell the user. On a zoom there is also
@@ -8385,7 +8395,10 @@ class DesignSession(LensSession):
                 own are needed without the "wavefront" merit. The watch window
                 lists them, but its own Run cannot use them. On a zoom also the
                 optional ``position``; the limit of 200 also holds for the
-                rows spread over the positions.
+                rows spread over the positions. edge_thickness reads both surfaces
+                at the larger of their two semi-apertures, often beyond the traced
+                beam, so an open air gap can read negative or have no value: read
+                min_edge_air_mm with evaluate.
             floors: ``"default"``: a share of the focal length for centre glass,
                 centre air and edge glass, lowered to fit the starting lens: 80 %
                 of its smallest value of that kind, but not under a third of the

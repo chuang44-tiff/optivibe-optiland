@@ -239,7 +239,8 @@ assert 0.0 < waves < 5.0
 back if the merit rose, was not finite, or the lens no longer verifies. The lens
 is exactly where it started. The usual cause is the soft `edge_thickness` operand reading the paraxial
 semi-aperture while `verify_system` measures the traced clear semi-diameter at every
-field and wavelength. Running the same stage again gives the same numbers, so change
+field and wavelength (between two elements the operand can so read an open air gap as
+negative: read `min_edge_air_mm` with `evaluate`). Running the same stage again gives the same numbers, so change
 something: raise the edge margins, or lower the weights of the image terms.
 
 ## Ramp the aperture and the field together
@@ -417,6 +418,22 @@ image height, which has a row above, and grade with the brief's.
 A height from first-order data is off by some tenths of a percent when the image is not
 at the paraxial focus, so for a limit under about 1 % take the row only as a start. It
 holds the full field alone: read `distortion_pct` over the field with `evaluate`.
+
+### Chief-ray angle at the sensor
+
+The default merit has no row for the chief-ray angle. When the brief limits it, add a
+limit on it in the `operands` of `optimize`:
+
+```json
+{"name": "AOI", "surface_number": -1, "Hx": 0, "Hy": 1, "Px": 0, "Py": 0,
+ "wavelength": 0.5876, "max": 17.5}
+```
+
+`surface_number` -1 is the image, and `wavelength` is the primary one, in um. Take `max`
+about half a degree inside the brief's limit, because the row is a penalty. It holds one
+field: read `chief_ray_angle_deg` over the field with `evaluate`, and add a row at the
+`Hy` of an inner field that is over. On a zoom give one row per position, each with its
+`position`. For a limit "at every field", grade with `field_fraction` null.
 
 ### Fields by real image height
 

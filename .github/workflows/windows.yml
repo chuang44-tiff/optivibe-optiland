@@ -1,0 +1,52 @@
+# The whole test suite on Windows, in parts that run at the same time (tests/part.py).
+# In a private copy it runs only when started by hand.
+name: Windows
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: Windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  tests:
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - tests/viewer --part 1/1
+          - tests --ignore=tests/viewer --part 1/4
+          - tests --ignore=tests/viewer --part 2/4
+          - tests --ignore=tests/viewer --part 3/4
+          - tests --ignore=tests/viewer --part 4/4
+    env:
+      QT_QPA_PLATFORM: offscreen
+      MPLBACKEND: Agg
+      OMP_NUM_THREADS: 1
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync --frozen --extra gui --group dev --python 3.12
+      - run: uv run --no-sync pytest -q -n auto -W ignore ${{ matrix.part }}
+  # One result for the whole workflow. A cancelled run is red until it is repeated. In a private copy the job
+  # is skipped unless the run is started by hand, so it is no required check there.
+  green:
+    name: Windows green
+    if: ${{ always() && (!github.event.repository.private || github.event_name == 'workflow_dispatch') }}
+    needs: [tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: test "${{ join(needs.*.result, ' ') }}" = "success"

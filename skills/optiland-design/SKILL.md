@@ -86,7 +86,9 @@ Tools used: `analyze`, `build_lens`, `check_lens`, `copy_lens`, `describe_lens`,
    `min_edge_glass_mm` row with `"comparator": "ge"`: `verify_lens` itself fails only
    at 0. The row reads the edges at the beam and knows no mounting rim: with a rim
    beyond the beam a positive element ends thinner, so say the margin you allow for
-   it. A brief's f/# for a near object can mean the paraxial one or the working one;
+   it. A brief's limits on centre thickness and air separation are
+   `min_center_glass_mm`, `min_center_air_mm` and `min_edge_air_mm` rows.
+   A brief's f/# for a near object can mean the paraxial one or the working one;
    ask, or say in the report which one was graded. A complete small file, numbers
    invented for the example:
 
@@ -169,8 +171,9 @@ For a near object `system` also has both `"object_distance_mm": 500.0` (from the
    `max` as a limit beside it, then `ramp_aperture` to the brief's f/#; widen the field
    with `set_system` in steps, optimizing at each. Building the merit, variables, bounds
    and ramps:
-   `references/merit-and-optimization.md`. The default merit holds no distortion: a
-   brief that limits it needs the row of "Distortion" there.
+   `references/merit-and-optimization.md`. The default merit holds no distortion and no
+   chief-ray angle: a brief that limits one needs the row of "Distortion" or
+   "Chief-ray angle at the sensor" there.
    Esc in the client or STOP in the window ends the run, and the lens keeps what a
    stopped run keeps. After STOP the tool returns its result; after Esc you never see
    it. After Esc or STOP, or when the person says they changed the lens, call
@@ -256,7 +259,7 @@ with a measurement. If the person tells you to stop, stop.
 
 `Criterion.metric` is one of these. `field_fraction` is a fraction of the full field, `field_max_deg` or `field_max_mm`, in
 [0, 1]; `None` means "worst over `system.field_grid`" for the field metrics and "system
-level" for the six scalar ones (which must be `None`).
+level" for the nine scalar ones (which must be `None`).
 
 | `metric` | Unit | `field_fraction` | `sample` keys |
 |---|---|---|---|
@@ -266,6 +269,9 @@ level" for the six scalar ones (which must be `None`).
 | `bfd_mm` | mm | `None` (scalar) | none |
 | `total_track_mm` | mm | `None` (scalar) | none |
 | `min_edge_glass_mm` | mm, the smallest edge of all glasses, as `verify_lens` reads it | `None` (scalar) | none |
+| `min_center_glass_mm` | mm, the smallest centre thickness of all glasses | `None` (scalar) | none |
+| `min_center_air_mm` | mm, the smallest air on axis between two elements | `None` (scalar) | none |
+| `min_edge_air_mm` | mm, the smallest air between two elements at the smaller of their two beams, as `verify_lens` judges it | `None` (scalar) | none |
 | `mtf_poly` | 0 to 1, min(T, S) | field, or worst | `frequency_lpmm` (required, > 0) |
 | `rms_wfe_waves` | waves, piston and tilt removed | field, or worst | `wavelength`: `"primary"` (default) or `"worst"` |
 | `rms_wfe_poly_waves` | waves, all wavelengths together: a piston per wavelength and one tilt removed | field, or worst | none |
@@ -273,6 +279,7 @@ level" for the six scalar ones (which must be `None`).
 | `distortion_pct` | absolute percent: f-tan at infinity, against the magnification for a near object | field, or worst (0 on axis is 0) | none |
 | `lateral_color_um` | um, chief-ray height spread | field, or worst (0 on axis is 0) | none |
 | `relative_illumination` | fraction of on-axis | field, or worst (0 on axis is 1) | none |
+| `chief_ray_angle_deg` | degrees, chief ray against the normal of the image surface | field, or worst | none |
 
 `rms_spot_um` and `rms_wfe_waves` count every part of the pupil by its area (12-ring
 Gaussian quadrature); the tolerance tools trace a spot of one color on a fixed even

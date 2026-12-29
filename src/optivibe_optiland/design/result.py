@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
 
 __all__ = [
+    "AirSpace",
     "Check",
     "GlassEdge",
     "SystemReport",
@@ -63,6 +64,29 @@ class GlassEdge:
 
 
 @dataclass(frozen=True)
+class AirSpace:
+    """One air space between two elements, as ``verify_system`` judges it.
+
+    Attributes:
+        first: The surface in front of the air, the back of an element.
+        last: The surface behind it, the front of the next element.
+        centre_mm: The air on axis in mm, all gaps between the two summed.
+        edge_mm: The air at the edge in mm; None when a sag raises or the edge
+            is not finite.
+        height_mm: The height the edge is read at, the smaller beam of the two
+            surfaces.
+        error: The words of the check for a sag that raised, else "".
+    """
+
+    first: int
+    last: int
+    centre_mm: float
+    edge_mm: float | None
+    height_mm: float
+    error: str = ""
+
+
+@dataclass(frozen=True)
 class SystemReport:
     """Outcome of :func:`optivibe_optiland.design.verify.verify_system`.
 
@@ -83,6 +107,9 @@ class SystemReport:
             lens's own aiming. The lens is never modified.
         glass_edges: One entry per glass, in surface order; empty when the lens
             has no glass or was not traced.
+        air_spaces: One entry per air space between two elements, in surface
+            order; empty when there is none, the lens was not traced or a
+            surface is reflective.
     """
 
     verdict: Verdict
@@ -92,6 +119,7 @@ class SystemReport:
     vignetted_fraction: Mapping[float, float]
     semi_diameters: Mapping[int, float]
     glass_edges: tuple[GlassEdge, ...] = ()
+    air_spaces: tuple[AirSpace, ...] = ()
 
 
 _P = ParamSpec("_P")

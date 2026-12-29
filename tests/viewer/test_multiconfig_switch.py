@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (  # noqa: E402
     QVBoxLayout,
     QWidget,
 )
+from picture import picture  # noqa: E402
 from shiboken6 import isValid  # noqa: E402
 from test_viewer_mcp import shown_window  # noqa: E402, F401
 from test_viewer_zoom import ROWS, _event, _lens, rig  # noqa: E402, F401
@@ -901,10 +902,14 @@ def test_what_qt_deletes_first_is_no_error(made, pump, raised, gone):
     holder, bar, switch = _titled(made, pump)
     switch.keep_clear(bar)
     if gone == "label":
-        _delete(bar.project_label)
+        # a stand-in: Optiland's own bar raises at its next layout without its label
+        plain = QWidget()
+        plain.project_label, plain.save_button = QLabel(plain), QWidget(plain)
+        switch.keep_clear(plain)
+        _delete(plain.project_label)
         switch.resize(60, 32)
         switch.move(3, 3)
-        switch.keep_clear(bar)
+        switch.keep_clear(plain)
     elif gone == "switch":
         _delete(switch)
         bar.resize(700, 40)
@@ -974,6 +979,7 @@ def test_a_drag_from_a_button_does_not_move_the_window(
     window.move(start)
 
 
+@pytest.mark.focus
 def test_no_button_takes_the_focus(qapp, made, pump_until):
     made.table()
     holder = QWidget()
@@ -1236,7 +1242,7 @@ def _settled(pump_until, button, text):
 
 def _ink(button):
     """The painted color that stands out most from the button's own ground."""
-    image = button.grab().toImage()
+    image = picture(button)
     ground = image.pixelColor(3, button.height() // 2)
 
     def far(color):
@@ -1296,7 +1302,7 @@ def test_the_look_in_both_themes(
                 assert _apart(ink, greyed) > 60, (theme, button, ink, greyed)
             # a filled triangle: wide at its base, gone off the axis at its tip
             for button, tip in ((previous, -1), (forward, 1)):
-                image = button.grab().toImage()
+                image = picture(button)
                 x, y = button.width() // 2, button.height() // 2
                 ink = _ink(button)
                 base = image.pixelColor(x - 3 * tip, y - 4)
@@ -1329,7 +1335,7 @@ def test_it_is_painted_as_the_title_bar(
         window.connector.load_optic_from_object(CookeTriplet())
         viewer._panel.set_table(_table(window.connector))
         pump(0.3)
-        image = bar.grab().toImage()
+        image = picture(bar)
 
         def color(x, y):
             return image.pixelColor(x, y)

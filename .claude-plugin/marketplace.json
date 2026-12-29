@@ -3,12 +3,12 @@
   "owner": {
     "name": "chuang44-tiff"
   },
-  "description": "Unofficial design skill and MCP server for Optiland: end-to-end lens design without writing Python.",
+  "description": "OptiVibe for Optiland: agentic lens design, from a written brief to a graded, saved lens while you watch. UNOFFICIAL, not made by the Optiland project.",
   "plugins": [
     {
       "name": "optivibe-optiland",
       "source": "./",
-      "description": "Unofficial design skill and MCP server for Optiland: end-to-end lens design without writing Python."
+      "description": "OptiVibe for Optiland: agentic lens design, from a written brief to a graded, saved lens while you watch. UNOFFICIAL, not made by the Optiland project."
     }
   ]
 }

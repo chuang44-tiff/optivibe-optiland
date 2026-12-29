@@ -157,6 +157,9 @@ def test_constants():
         "bfd_mm",
         "total_track_mm",
         "min_edge_glass_mm",
+        "min_center_glass_mm",
+        "min_center_air_mm",
+        "min_edge_air_mm",
     } == SCALAR_METRICS
     assert {
         "efl_mm",
@@ -169,9 +172,13 @@ def test_constants():
         "distortion_pct",
         "lateral_color_um",
         "relative_illumination",
+        "chief_ray_angle_deg",
         "bfd_mm",
         "total_track_mm",
         "min_edge_glass_mm",
+        "min_center_glass_mm",
+        "min_center_air_mm",
+        "min_edge_air_mm",
     } == METRICS
 
 

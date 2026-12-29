@@ -635,17 +635,17 @@ def test_evaluate_gives_the_aiming_warning_the_real_aiming_flag(monkeypatch, fai
     assert ("see real_aiming" in aiming) is failed
 
 
-def test_the_tool_takes_thirteen_metrics_and_refuses_fourteen():
-    """Mutation: the count left at 12."""
+def test_the_tool_takes_seventeen_metrics_and_refuses_eighteen():
+    """Mutation: the count left at 13."""
     lens = _triplet()
-    assert len(assess.evaluate_result(lens, ["efl_mm"] * 13)["rows"]) == 13
-    with pytest.raises(ValueError, match=r"^\[bad_input\] .*1 to 13"):
-        assess.evaluate_result(lens, ["efl_mm"] * 14)
+    assert len(assess.evaluate_result(lens, ["efl_mm"] * 17)["rows"]) == 17
+    with pytest.raises(ValueError, match=r"^\[bad_input\] .*1 to 17"):
+        assess.evaluate_result(lens, ["efl_mm"] * 18)
 
 
 def test_the_docstrings_say_the_metric_and_its_warnings():
     evaluate = " ".join(DesignSession.evaluate.__doc__.split())
-    assert "1 to 13 metric names" in evaluate
+    assert "1 to 17 metric names" in evaluate
     assert "``min_edge_glass_mm`` is traced" in evaluate
     for name in ("real_aiming", "edge_rim", "zoom_sizes", "largest_semi_diameters"):
         assert name in evaluate

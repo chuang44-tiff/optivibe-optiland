@@ -1,0 +1,47 @@
+# The test suite on macOS, with real windows. Green means: no failure that is not in ci/mac-known-failures.txt.
+# In a private copy it runs only when started by hand. Before a merge the maintainer's Mac runs the local Mac CI instead
+# (uv run python ci/mac_ci.py --post): the window tests in Docker, all others on macOS.
+name: macOS
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: macOS-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  macos:
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - --windows
+          - --rest --part 1/3
+          - --rest --part 2/3
+          - --rest --part 3/3
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync --frozen --extra gui --group dev --python 3.12
+      - run: uv run --no-sync python ci/mac_ci.py ${{ matrix.part }} --workers 3
+  # One result for the whole workflow. A cancelled run is red until it is repeated. In a private copy the job
+  # is skipped unless the run is started by hand, so it is no required check there.
+  green:
+    name: macOS green
+    if: ${{ always() && (!github.event.repository.private || github.event_name == 'workflow_dispatch') }}
+    needs: [macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: test "${{ join(needs.*.result, ' ') }}" = "success"

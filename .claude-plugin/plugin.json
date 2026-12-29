@@ -1,10 +1,14 @@
 {
   "name": "optivibe-optiland",
-  "description": "Unofficial design skill and MCP server for Optiland: end-to-end lens design without writing Python.",
+  "version": "0.1.0",
+  "description": "OptiVibe for Optiland: agentic lens design, from a written brief to a graded, saved lens while you watch. UNOFFICIAL, not made by the Optiland project.",
   "author": {
     "name": "chuang44-tiff"
   },
   "license": "MIT",
+  "homepage": "https://github.com/chuang44-tiff/optivibe-optiland",
+  "repository": "https://github.com/chuang44-tiff/optivibe-optiland",
+  "keywords": ["optics", "lens-design", "optiland", "agent"],
   "mcpServers": {
     "optivibe-optiland": {
       "command": "uv",

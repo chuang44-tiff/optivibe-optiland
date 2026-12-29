@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import optiland.backend as be
 from optiland.distribution import GaussianQuadrature
+from optiland.optimization.operand.ray import RayOperand
 from optiland.psf import MMDFTPSF
 from optiland.utils import get_working_FNO
 from optiland.wavefront import Wavefront
@@ -24,6 +25,9 @@ from optivibe_optiland.design.criteria import SCALAR_METRICS, Criterion, SystemS
 from optivibe_optiland.design.fold import FOLD_FIX, fold_note
 from optivibe_optiland.design.result import on_numpy
 from optivibe_optiland.design.verify import (
+    _air_gaps,
+    _glass_slabs,
+    _reflective,
     field_within_tolerance,
     in_air,
     object_distance,
@@ -992,6 +996,21 @@ def _lateral_color(
     ) * 1000.0, "chief-ray image height, max minus min over wavelengths"
 
 
+def _chief_ray_angle(
+    lens: Optic, system: SystemSpec, hy: float, crit: Criterion
+) -> tuple[float, str]:
+    wl = float(lens.primary_wavelength)
+    _chief(lens, hy, wl)  # AOI alone gives an angle for a clipped one
+    value = _f(RayOperand.AOI(lens, -1, 0.0, hy, 0.0, 0.0, wl))
+    basis = (
+        f"angle between the chief ray and the normal of the image surface at {wl:g} um"
+    )
+    medium = lens.surfaces[-2].material_post
+    if not in_air(lens, medium):
+        basis += f", inside the last medium of index {_num(_f(medium.n(wl)))}"
+    return value, basis
+
+
 def _solid_angle(lens: Optic, hy: float, wavelength: float) -> float:
     t = np.linspace(0.0, 2.0 * np.pi, _RING_RAYS, endpoint=False)
     rays = lens.trace_generic(
@@ -1036,6 +1055,7 @@ _FIELD_METRICS: dict[str, Callable[[Optic, SystemSpec, float, Criterion], tuple]
     "distortion_pct": _distortion,
     "lateral_color_um": _lateral_color,
     "relative_illumination": _relative_illumination,
+    "chief_ray_angle_deg": _chief_ray_angle,
 }
 
 
@@ -1120,12 +1140,88 @@ def _scalar(lens: Optic, metric: str) -> tuple[float, str]:
     raise MetricRefused(f"unknown metric {metric!r}")
 
 
-def _min_edge_glass(lens: Optic, report: SystemReport | None) -> tuple[float, str]:
-    """Return the smallest of the glass edges of verify, and where it was read."""
+def _refuse_reflective(lens: Optic) -> None:
+    if _reflective(lens):
+        raise MetricRefused(
+            "a surface is reflective: behind a mirror thicknesses are negative"
+        )
+
+
+def _spaces(lens: Optic) -> list[tuple[int, int]]:
+    """The air spaces of ``verify_system``; refused when there is none."""
+    _refuse_reflective(lens)
+    gaps = _air_gaps(lens)
+    if not gaps:
+        raise MetricRefused("the lens has no air space between two elements")
+    return gaps
+
+
+def _thickness(lens: Optic, k: int) -> float:
+    """The thickness after surface ``k``; refused when it is not finite."""
+    value = _f(lens.surfaces.surfaces[k].thickness)
+    if not math.isfinite(value):
+        raise MetricRefused(f"the thickness of surface {k} is not finite")
+    return value
+
+
+def _over_stop(lens: Optic, first: int, last: int) -> str:
+    inside = lens.surfaces.surfaces[first + 1 : last]
+    return " over the stop" if any(s.is_stop for s in inside) else ""
+
+
+def _min_center_glass(lens: Optic) -> tuple[float, str]:
+    """Return the smallest centre thickness of all glasses, and where it is."""
+    _refuse_reflective(lens)
+    slabs = _glass_slabs(lens)
+    if not slabs:
+        raise MetricRefused("the lens has no glass")
+    value, k = min((_thickness(lens, k), k) for k in slabs)
+    return value, f"centre of the glass between surfaces {k} and {k + 1}"
+
+
+def _min_center_air(lens: Optic) -> tuple[float, str]:
+    """Return the smallest air on axis between two elements, and where it is."""
+    value, first, last = min(
+        (sum(_thickness(lens, k) for k in range(first, last)), first, last)
+        for first, last in _spaces(lens)
+    )
+    return value, (
+        f"air on axis between surfaces {first} and {last}"
+        f"{_over_stop(lens, first, last)}"
+    )
+
+
+def _min_edge_air(lens: Optic, report: SystemReport | None) -> tuple[float, str]:
+    """Return the smallest air at the edge between two elements, as verify reads it."""
+    _spaces(lens)  # refused before any trace
+    report = _traced(lens, report)
+    for space in report.air_spaces:
+        if space.edge_mm is None:
+            raise MetricRefused(
+                f"air space s{space.first}-s{space.last} has no edge and could be "
+                "the smallest; see verify_lens"
+            )
+    space = min(report.air_spaces, key=lambda s: s.edge_mm)
+    return space.edge_mm, (
+        f"air between surfaces {space.first} and {space.last}"
+        f"{_over_stop(lens, space.first, space.last)} at semi-diameter "
+        f"{space.height_mm:.3f} mm, the smaller beam of the two surfaces; the "
+        "elements can be larger"
+    )
+
+
+def _traced(lens: Optic, report: SystemReport | None) -> SystemReport:
+    """Return the system report with a trace; refused when the trace failed."""
     if report is None:
         report = verify_system(lens)
     if not any(c.name == "trace" and c.verdict == "pass" for c in report.checks):
         raise MetricRefused(report.why)
+    return report
+
+
+def _min_edge_glass(lens: Optic, report: SystemReport | None) -> tuple[float, str]:
+    """Return the smallest of the glass edges of verify, and where it was read."""
+    report = _traced(lens, report)
     if not report.glass_edges:
         raise MetricRefused("the lens has no glass")
     for edge in report.glass_edges:
@@ -1174,8 +1270,8 @@ def measure(
             full field), ``sample`` and ``comparator`` select what is measured.
         system: The task's system definition (full field, wavelength weights).
         report: What ``verify_system`` gave for this very lens, unchanged since.
-            Only ``min_edge_glass_mm`` reads it, and ``None`` makes it call
-            ``verify_system`` itself.
+            Only ``min_edge_glass_mm`` and ``min_edge_air_mm`` read it, and
+            ``None`` makes them call ``verify_system`` themselves.
 
     Returns:
         The measurement, with ``value=None`` and a reason in ``why`` when refused.
@@ -1191,6 +1287,12 @@ def measure(
                 return Measurement(None, "", note, fix=FOLD_FIX)
         if metric == "min_edge_glass_mm":
             return _finish(*_min_edge_glass(lens, report))
+        if metric == "min_edge_air_mm":
+            return _finish(*_min_edge_air(lens, report))
+        if metric == "min_center_glass_mm":
+            return _finish(*_min_center_glass(lens))
+        if metric == "min_center_air_mm":
+            return _finish(*_min_center_air(lens))
         if metric in SCALAR_METRICS:
             value, basis = _scalar(lens, metric)
             return _finish(value, basis)

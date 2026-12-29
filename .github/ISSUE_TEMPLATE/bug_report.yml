@@ -1,0 +1,48 @@
+name: Bug report or system report
+description: Something misbehaved, or you ran optivibe-optiland on a system we have not tested.
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This is an unofficial project. Problems of Optiland itself belong to
+        [Optiland](https://github.com/optiland/optiland/issues). Please attach only lens files that you may publish.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What is this?
+      options:
+        - Something misbehaved
+        - It works on a system you have not tested
+        - A question
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      placeholder: "Windows 11, macOS 15.5 on an M2, Ubuntu 24.04"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "From `claude plugin list`, or the commit you use."
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: Program and model
+      placeholder: "Claude Code 2.1, Opus 5.6"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: "What you asked, the tool call and its answer if you have them, and what you expected."
+    validations:
+      required: true

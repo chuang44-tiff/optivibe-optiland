@@ -868,8 +868,8 @@ def test_evaluate_numbers_the_criterion_of_every_row(triplet, session, monkeypat
 
 _BAD_METRICS = [
     ("bare string", "efl_mm", "bad_input", "must be a list"),
-    ("empty list", [], "bad_input", "1 to 13"),
-    ("fourteen metrics", ["efl_mm"] * 14, "bad_input", "1 to 13"),
+    ("empty list", [], "bad_input", "1 to 17"),
+    ("eighteen metrics", ["efl_mm"] * 18, "bad_input", "1 to 17"),
     ("a number in the list", ["efl_mm", 3], "bad_input", "must be a string"),
     ("a bool in the list", [True], "bad_input", "must be a string"),
     ("unknown metric", ["strehl"], "unknown_name", "Available:"),
@@ -1003,6 +1003,9 @@ def test_metric_units_table_gives_every_metric_its_unit():
         "bfd_mm": "mm",
         "total_track_mm": "mm",
         "min_edge_glass_mm": "mm",
+        "min_center_glass_mm": "mm",
+        "min_center_air_mm": "mm",
+        "min_edge_air_mm": "mm",
         "fno": "1",
         "working_fno": "1",
         "mtf_poly": "1",
@@ -1012,6 +1015,7 @@ def test_metric_units_table_gives_every_metric_its_unit():
         "rms_wfe_waves": "waves",
         "rms_wfe_poly_waves": "waves",
         "distortion_pct": "%",
+        "chief_ray_angle_deg": "deg",
     }
 
 

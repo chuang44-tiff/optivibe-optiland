@@ -395,17 +395,17 @@ def test_usual_lenses_are_taken(make):
     assert value == pytest.approx(_cone(lens), rel=1e-3)
 
 
-# --- thirteen metrics, and the warnings ----------------------------------------------
+# --- seventeen metrics, and the warnings ---------------------------------------------
 
 
-def test_there_are_13_metrics_6_of_them_scalar():
-    assert len(METRICS) == 13 and len(SCALAR_METRICS) == 6
+def test_there_are_17_metrics_9_of_them_scalar():
+    assert len(METRICS) == 17 and len(SCALAR_METRICS) == 9
     assert "working_fno" in SCALAR_METRICS
     lens = CookeTriplet()
-    assert len(assess.evaluate_result(lens, ["efl_mm"] * 13)["rows"]) == 13
-    with pytest.raises(ValueError, match=r"^\[bad_input\] .*1 to 13"):
-        assess.evaluate_result(lens, ["efl_mm"] * 14)
-    assert "1 to 13 metric names" in " ".join(DesignSession.evaluate.__doc__.split())
+    assert len(assess.evaluate_result(lens, ["efl_mm"] * 17)["rows"]) == 17
+    with pytest.raises(ValueError, match=r"^\[bad_input\] .*1 to 17"):
+        assess.evaluate_result(lens, ["efl_mm"] * 18)
+    assert "1 to 17 metric names" in " ".join(DesignSession.evaluate.__doc__.split())
 
 
 def test_the_paraxial_fno_warning_names_working_fno():

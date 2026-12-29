@@ -27,6 +27,7 @@ from optiland.distribution import create_distribution
 from optiland.materials import IdealMaterial, Material
 
 from optivibe_optiland.design.result import (
+    AirSpace,
     Check,
     GlassEdge,
     SystemReport,
@@ -852,44 +853,28 @@ def _thickness_checks(
     return checks, rims
 
 
-def _air_space_checks(lens: Optic, radii: Mapping[int, float] | None) -> list[Check]:
-    """Check the air spaces between two elements for touch or crossing.
+def _reflective(lens: Optic) -> bool:
+    """True if any surface ``1..N-2`` is reflective."""
+    return any(
+        getattr(getattr(s, "interaction_model", None), "is_reflective", False)
+        for s in lens.surfaces.surfaces[1:-1]
+    )
+
+
+def _air_gaps(lens: Optic) -> list[tuple[int, int]]:
+    """The first and last surface of every air space between two elements.
 
     A space is a maximal run of consecutive air gaps among the gaps
     ``1..N-3``, so both bounding surfaces are optical surfaces ``1..N-2``; a
-    run is judged only when it lies between two elements: ``k >= 2`` and
-    neither bounding surface faces air (the material after ``surfaces[k - 1]``
-    and after ``surfaces[j + 1]`` are both non-air). A space bounded by the
-    object side, a stop or a dummy is never judged. For a judged space the air
-    must be more than 0 on axis and at the edge, where
-    ``edge = t + sag_last(0, h) - sag_first(0, h)``, ``t`` is the summed
-    thickness of the run's gaps and ``h = min(radii[k], radii[j + 1])`` (two
-    separate elements overlap only out to the smaller radius). Scope: sag is
-    taken as monotonic over ``0..h``, so the clearance is at least
-    ``min(axis, edge)``; an interior minimum of a meniscus air space is out of
-    scope. Nothing is checked when a trace failed (``radii is None``) or when
-    any surface ``1..N-2`` is reflective.
-
-    Args:
-        lens: The lens to check. It is not modified.
-        radii: The traced semi-diameters per surface, or ``None`` when a
-            trace failed.
-
-    Returns:
-        One failing check per judged space whose on-axis or edge thickness is
-        0 or less, each named ``edge_thickness_air_s{k}`` for the space's
-        first surface ``k``.
+    run counts only when it lies between two elements: ``k >= 2`` and neither
+    bounding surface faces air (the material after ``surfaces[k - 1]`` and after
+    ``surfaces[j + 1]`` are both non-air). A space bounded by the object side,
+    a stop or a dummy does not count.
     """
-    if radii is None:
-        return []
     surfaces = lens.surfaces.surfaces
     n = len(surfaces)
-    for surface in surfaces[1 : n - 1]:
-        model = getattr(surface, "interaction_model", None)
-        if getattr(model, "is_reflective", False):
-            return []
     wl = lens.primary_wavelength
-    checks: list[Check] = []
+    found: list[tuple[int, int]] = []
     gap = 1
     while gap <= n - 3:
         if not _is_air(surfaces[gap].material_post, wl):
@@ -907,49 +892,87 @@ def _air_space_checks(lens: Optic, radii: Mapping[int, float] | None) -> list[Ch
             continue
         if _is_air(surfaces[last].material_post, wl):
             continue
-        t = sum(_f(surfaces[i].thickness) for i in range(k, j + 1))
+        found.append((k, last))
+    return found
+
+
+def _air_spaces(lens: Optic, radii: Mapping[int, float] | None) -> list[AirSpace]:
+    """Read every air space between two elements on axis and at its edge.
+
+    ``edge = t + sag_last(0, h) - sag_first(0, h)``, ``t`` is the summed
+    thickness of the space's gaps and ``h = min(radii[first], radii[last])``
+    (two separate elements overlap only out to the smaller radius). Scope: sag
+    is taken as monotonic over ``0..h``, so the clearance is at least
+    ``min(axis, edge)``; an interior minimum of a meniscus air space is out of
+    scope.
+
+    Args:
+        lens: The lens. It is not modified.
+        radii: The traced semi-diameters per surface, or ``None`` when a
+            trace failed.
+
+    Returns:
+        One record per space of :func:`_air_gaps`; none when a trace failed
+        (``radii is None``) or when any surface ``1..N-2`` is reflective.
+    """
+    if radii is None or _reflective(lens):
+        return []
+    surfaces = lens.surfaces.surfaces
+    found: list[AirSpace] = []
+    for k, last in _air_gaps(lens):
+        t = sum(_f(surfaces[i].thickness) for i in range(k, last))
         h = min(radii.get(k, 0.0), radii.get(last, 0.0))
         try:
             first_sag = _f(surfaces[k].geometry.sag(0.0, h))
             last_sag = _f(surfaces[last].geometry.sag(0.0, h))
         except Exception as exc:  # noqa: BLE001
-            checks.append(
-                Check(
-                    f"edge_thickness_air_s{k}",
-                    "fail",
-                    f"air space s{k}-s{last}: sag at height {h:.3f} mm raised "
-                    f"{type(exc).__name__}: {str(exc)[:80]}",
-                )
+            error = (
+                f"air space s{k}-s{last}: sag at height {h:.3f} mm raised "
+                f"{type(exc).__name__}: {str(exc)[:80]}"
             )
+            found.append(AirSpace(k, last, t, None, h, error))
             continue
         edge = t + last_sag - first_sag
-        if not math.isfinite(edge):
-            checks.append(
-                Check(
-                    f"edge_thickness_air_s{k}",
-                    "fail",
-                    f"air space s{k}-s{last} edge is not finite (sag NaN)",
-                )
-            )
+        found.append(AirSpace(k, last, t, edge if math.isfinite(edge) else None, h))
+    return found
+
+
+def _air_space_checks(lens: Optic, radii: Mapping[int, float] | None) -> list[Check]:
+    """Check the air spaces between two elements for touch or crossing.
+
+    For a judged space the air must be more than 0 on axis and at the edge.
+
+    Args:
+        lens: The lens to check. It is not modified.
+        radii: The traced semi-diameters per surface, or ``None`` when a
+            trace failed.
+
+    Returns:
+        One failing check per judged space whose on-axis or edge thickness is
+        0 or less or cannot be read, each named ``edge_thickness_air_s{k}`` for
+        the space's first surface ``k``.
+    """
+    checks: list[Check] = []
+    for space in _air_spaces(lens, radii):
+        k, last, t, edge = space.first, space.last, space.centre_mm, space.edge_mm
+        if space.error:
+            why = space.error
+        elif edge is None:
+            why = f"air space s{k}-s{last} edge is not finite (sag NaN)"
         elif t <= 0.0:
-            checks.append(
-                Check(
-                    f"edge_thickness_air_s{k}",
-                    "fail",
-                    f"air space s{k}-s{last} is {t:.4f} mm on axis: the "
-                    "elements touch or cross at the vertex",
-                )
+            why = (
+                f"air space s{k}-s{last} is {t:.4f} mm on axis: the "
+                "elements touch or cross at the vertex"
             )
         elif edge <= 0.0:
-            checks.append(
-                Check(
-                    f"edge_thickness_air_s{k}",
-                    "fail",
-                    f"air space s{k}-s{last} edge {edge:.4f} mm <= 0 at "
-                    f"semi-diameter {h:.3f} mm (air {t:.4f} mm on axis): the "
-                    "elements touch or cross",
-                )
+            why = (
+                f"air space s{k}-s{last} edge {edge:.4f} mm <= 0 at "
+                f"semi-diameter {space.height_mm:.3f} mm (air {t:.4f} mm on axis): "
+                "the elements touch or cross"
             )
+        else:
+            continue
+        checks.append(Check(f"edge_thickness_air_s{k}", "fail", why))
     return checks
 
 
@@ -1273,6 +1296,7 @@ def verify_system(
         MappingProxyType(dict(beams.vignetted)),
         semi,
         tuple(glass_edges),
+        tuple(_air_spaces(lens, sizes)),
     )
 
 

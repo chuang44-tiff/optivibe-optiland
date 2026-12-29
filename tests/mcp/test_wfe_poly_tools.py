@@ -87,11 +87,11 @@ def test_evaluate_takes_the_lens_weights_and_counts_them(session, weights, words
     assert f"over {words}" in row["basis"]
 
 
-def test_evaluate_takes_13_metrics_and_refuses_14(session):
+def test_evaluate_takes_17_metrics_and_refuses_18(session):
     handle, _ = _load(session)
-    names = ["efl_mm"] * 12 + [METRIC]
-    assert len(session.evaluate(handle, names, fields=[0.0])["rows"]) == 13
-    with pytest.raises(ValueError, match=r"^\[bad_input\].*1 to 13"):
+    names = ["efl_mm"] * 16 + [METRIC]
+    assert len(session.evaluate(handle, names, fields=[0.0])["rows"]) == 17
+    with pytest.raises(ValueError, match=r"^\[bad_input\].*1 to 17"):
         session.evaluate(handle, [*names, "efl_mm"])
 
 

@@ -128,7 +128,7 @@ _GLASSES_NOTE = (
 _DESIGN_INSTRUCTIONS = f"""\
 Call status once at the start.
 {_START_UP}
-Optiland design server. Build, check and save lenses with tool calls.
+OptiVibe for Optiland, unofficial: build, check and save lenses with tool calls.
 
 Handles: load_lens, new_lens, copy_lens, lens_at_temperature and
 get_viewer_lens return a handle such as "lens-1"; starting_points returns
@@ -641,7 +641,7 @@ def create_server(root: str | Path) -> MCPServer:
     # still running in a daemon thread must not decide when the process is
     # allowed to leave.
     atexit.register(session._shutdown_watch)
-    server = MCPServer("optiland", instructions=_DESIGN_INSTRUCTIONS)
+    server = MCPServer("optivibe-optiland", instructions=_DESIGN_INSTRUCTIONS)
     # Before the cancel middleware, so that a refused call starts no task.
     server.middleware.append(_refuse_unknown_arguments(server))
     server.middleware.append(_cancel_with_call)

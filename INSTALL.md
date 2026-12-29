@@ -1,12 +1,14 @@
-# Installing and using optivibe-optiland
+# Installing and using OptiVibe for Optiland
+
+**Unofficial:** this is not Optiland's own MCP server, and the Optiland project does not support it.
 
 The short version is in the [README](README.md). This file has the rest: each way to install, what was tested,
 the window, the optional lens generator, what is put on your computer, how to remove it, and other programs.
 
 ## Install
 
-Each way below says what has been tested. On Windows, Claude Code installs the plugin and finds its tools; a
-whole design with the installed plugin, or in a conversation, and the desktop app, are not tested yet. The
+Each way below says what has been tested. On Windows and on a Mac, Claude Code installs the plugin and finds its
+tools; the desktop app, and a whole design with the installed plugin, are not tested yet. The
 [demos](demos/README.md) ran without anybody helping, from a copy of the repository.
 
 What you need: [Claude Code](https://code.claude.com/docs/en/setup), or the
@@ -16,9 +18,15 @@ reopen the app, so that they find it); about 2.5 GB of free disk space. You need
 fetches one (3.11 or newer) if there is none that fits. If that alone takes longer than Claude waits,
 Reconnect helps (see below).
 
-On a Mac: Apple silicon and macOS 14 or newer. Not yet tested on a Mac.
+On a Mac: Apple silicon and macOS 14 or newer. Tested on one Mac, an M4 Max with macOS 27.2.
 
-**Claude Code**, in a terminal (PowerShell on Windows, Terminal on a Mac; tested on Windows):
+On Linux: glibc 2.34 or newer, on an ARM processor 2.39 or newer, because PySide6, which Optiland needs, has no package
+for older ones. On an older system the plugin installs, but the lens tools cannot start; so it was on Debian 12 (ARM).
+Tested on Ubuntu 24.04 (ARM, in Docker): the install command, and the installed server, which loaded and measured a
+sample lens for a script. Not tested: Claude Code using the tools on Linux, and installing on x86_64. The test suite
+runs on Ubuntu 24.04 (x86_64) for every change.
+
+**Claude Code**, in a terminal (PowerShell on Windows, Terminal on a Mac; tested on both):
 
 ```sh
 claude plugin install optivibe-optiland --marketplace chuang44-tiff/optivibe-optiland
@@ -51,16 +59,21 @@ start.)
 On a Mac, the app started from the Dock may not find `uv`. Then quit it and start it from the Terminal:
 `open -a Claude --env PATH="$PATH"` (not tested).
 
-First sentence to try: "Load the sample Cooke triplet and tell me its focal length and f-number." Then: "Open
-the window."
+First sentence to try: "Load the sample Cooke triplet and tell me its focal length and f-number." Then: "Open the
+window." After an installation or an update, the first drawing in the window takes about half a minute, more on a
+slower computer: Optiland prepares its ray tracing then and keeps it for later. Wait for the drawing before you or
+the assistant change the lens, or it starts over. Without the window, the first answer that needs real rays, such as
+a spot size, takes that long instead.
 
 ## The window
 
 The window is Optiland's own window as a watch window: it shows the lens the assistant works on, and has a
 STOP button. Ask for it. It can close together with the program that started the server, so save in the
-window, or ask the assistant to save, what you want to keep. Opening it through the assistant was tried in
-automatic tests on Windows only, not yet on a real screen. The window on a real screen of macOS or Linux is
-not tested. On a Mac it may open behind the others; look for its icon in the Dock.
+window, or ask the assistant to save, what you want to keep. Opening it through the assistant works on
+a Mac's real screen. STOP was tested there from a copy of this repository, pressed by a test program. On Windows the
+window was used on a real screen from a copy of this repository: whole designs, STOP pressed by hand, and changes by
+hand that the assistant picked up. On a real screen of Linux it was not tried at all.
+On a Mac it may open behind the others; look for its icon in the Dock.
 
 By hand (tested on Windows): `<folder>` is this repository as a folder ([Other programs](#other-programs) says
 how to get it) or, with the Claude plugin, the plugin's own folder ([Using it](#using-it) says how to find it).
@@ -128,6 +141,16 @@ two weeks; you can delete it earlier. `uv` keeps the downloaded packages in its 
 programs share; `uv cache clean` empties it for all of them. A plugin added from a folder on disk is used in
 place, and its `.venv` is in that folder.
 
+## Update
+
+A new version comes with a new number; [CHANGELOG.md](CHANGELOG.md) lists them. Claude Code does not fetch it by itself
+unless you turn on auto-update for this marketplace (`/plugin`, Marketplaces). By hand, then start Claude again:
+
+```sh
+claude plugin marketplace update optivibe-optiland
+claude plugin update optivibe-optiland@optivibe-optiland
+```
+
 ## Remove
 
 Tested on Windows. Close the window first; your lens folder stays.
@@ -143,7 +166,7 @@ In the app: +, Plugins, Manage plugins, Installed (not tested).
 
 | Program | Where the entry goes | Where the skill goes | Tested |
 |---|---|---|---|
-| Claude Code | the plugin | comes with the plugin | tested on Windows: the tools are there at the first start |
+| Claude Code | the plugin | comes with the plugin | tested on Windows and a Mac: the tools are there at the first start |
 | Claude app, Code tab | the plugin | comes with the plugin | not tested |
 | Codex | `~/.codex/config.toml` | `~/.agents/skills/` | tested on Windows: lists the tools |
 | OpenCode | `opencode.json` in the lens folder, or `~/.config/opencode/opencode.json` | `~/.config/opencode/skills/` | tested on Windows: connects |
