@@ -638,6 +638,7 @@ def test_a_call_cancelled_while_it_waits_is_not_passed_on(stand):
     stand.go()
 
     assert client.answer()["id"] == "x"
+    client.ask(_call(2))  # once this is answered, all before it has arrived
     # "1" took only the call "1", True and "y" took nothing, 1 only the call 1
     assert stand.log() == [
         _line(_initialize()),
@@ -645,6 +646,7 @@ def test_a_call_cancelled_while_it_waits_is_not_passed_on(stand):
         _line(_call("x")),
         _line(_cancel(True)),
         _line(_cancel("y")),
+        _line(_call(2)),
     ]
     client.close()
     assert client.rest() == []

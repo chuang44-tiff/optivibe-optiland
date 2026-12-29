@@ -48,6 +48,7 @@ from optiland.samples.objectives import CookeTriplet  # noqa: E402
 from optiland_gui.services.file_service import json_inf_nan_hook  # noqa: E402
 from optiland_gui.services.job_records import JobRequest, JobResult  # noqa: E402
 from PySide6.QtCore import SIGNAL, Qt, QTimer  # noqa: E402
+from PySide6.QtGui import QGuiApplication  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QDialog,
     QDockWidget,
@@ -929,6 +930,7 @@ def test_a_lens_event_without_an_optic_says_bad_lens(
     assert _shape(watch_window.connector.get_optic().to_dict()) == wanted
 
 
+@pytest.mark.focus
 def test_a_modal_deferred_apply_lands_after_the_modal_closes(
     tmp_path,
     make_viewer,
@@ -1373,23 +1375,35 @@ def test_a_run_arms_the_dock_stop_and_one_press_sends_one_line(
 # --- quitting -------------------------------------------------------------------------
 
 
-def test_quit_removes_its_own_port_file(tmp_path, make_viewer, qapp):
-    make_viewer(tmp_path)
-    assert (tmp_path / PORT_FILE_NAME).exists()
-    qapp.aboutToQuit.emit()  # the cleanup is connected here
-    assert not (tmp_path / PORT_FILE_NAME).exists()
+def test_quit_removes_its_own_port_file(tmp_path, make_viewer, qapp, quitting):
+    # a program sends the signal once: these tests send a stand-in's, since a
+    # second one by hand is a segmentation fault once QtWebEngine runs
+    real: list = []
+
+    def spy():
+        real.append(True)
+
+    qapp.aboutToQuit.connect(spy)
+    try:
+        make_viewer(tmp_path)
+        assert (tmp_path / PORT_FILE_NAME).exists()
+        quitting.aboutToQuit.emit()  # the cleanup is connected here
+        assert not (tmp_path / PORT_FILE_NAME).exists()
+        assert real == []
+    finally:
+        qapp.aboutToQuit.disconnect(spy)
 
 
-def test_quit_keeps_a_port_file_with_a_foreign_token(tmp_path, make_viewer, qapp):
+def test_quit_keeps_a_port_file_with_a_foreign_token(tmp_path, make_viewer, quitting):
     make_viewer(tmp_path)
     write_json(
         tmp_path / PORT_FILE_NAME, {"port": 1, "token": "ab" * 16, "proto": PROTOCOL}
     )
-    qapp.aboutToQuit.emit()
+    quitting.aboutToQuit.emit()
     assert _read_port_file_text(tmp_path)["token"] == "ab" * 16
 
 
-def test_quit_keeps_a_link_at_the_port_file_path(tmp_path, make_viewer, qapp):
+def test_quit_keeps_a_link_at_the_port_file_path(tmp_path, make_viewer, quitting):
     # when the OS refuses symlinks, the test falls back to a junction,
     # another link kind with the same "not a regular file to os.lstat"
     # property that the viewer's guards key on, rather than skipping
@@ -1418,7 +1432,7 @@ def test_quit_keeps_a_link_at_the_port_file_path(tmp_path, make_viewer, qapp):
         target.write_text(own_bytes, encoding="utf-8")  # fills the dangling link
     # the target holds the viewer's own token: a quit that follows the
     # link instead of refusing it would delete somebody's real file
-    qapp.aboutToQuit.emit()
+    quitting.aboutToQuit.emit()
     assert os.path.lexists(path)  # the link stands, untouched
     if target.is_dir():  # the junction variant keeps its content behind it
         kept = (target / "port.json").read_text(encoding="utf-8")
@@ -1427,16 +1441,60 @@ def test_quit_keeps_a_link_at_the_port_file_path(tmp_path, make_viewer, qapp):
     assert json.loads(kept)["token"] == viewer.token
 
 
-def test_quit_keeps_a_directory_at_the_port_file_path(tmp_path, make_viewer, qapp):
+def test_quit_keeps_a_directory_at_the_port_file_path(tmp_path, make_viewer, quitting):
     make_viewer(tmp_path)
     path = tmp_path / PORT_FILE_NAME
     os.unlink(path)
     path.mkdir()
     inner = path / "keep.txt"
     inner.write_text("keep", encoding="utf-8")
-    qapp.aboutToQuit.emit()
+    quitting.aboutToQuit.emit()
     assert path.is_dir()
     assert inner.read_text(encoding="utf-8") == "keep"
+
+
+#: A program of its own that quits as a program does, and never calls ``shutdown``.
+_REAL_QUIT = """
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, sys.argv[1])
+from isolate import isolate_settings
+
+isolate_settings()
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication, QMainWindow
+
+from optivibe_optiland.viewer import WatchViewer
+from optivibe_optiland.watch import PORT_FILE_NAME
+
+app = QApplication([])
+window = QMainWindow()
+root = Path(sys.argv[2])
+viewer = WatchViewer(root, SimpleNamespace(get_optic=lambda: None), window)
+port = root / PORT_FILE_NAME
+print("before", port.exists(), flush=True)
+QTimer.singleShot(0, app.quit)
+code = app.exec()
+print("after", port.exists(), "exec", code, flush=True)
+"""
+
+
+def test_a_real_quit_removes_the_port_file(tmp_path):
+    done = subprocess.run(
+        [sys.executable, "-c", _REAL_QUIT, str(Path(__file__).parent), str(tmp_path)],
+        env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    said = done.stdout.splitlines()
+    assert "before True" in said, done.stdout
+    assert "after False exec 0" in said, done.stdout
+    assert not (tmp_path / PORT_FILE_NAME).exists()
 
 
 # --- the pre-hello budget and the last look ---------------------------------------
@@ -1964,6 +2022,7 @@ def test_a_disconnect_leaves_the_zoom_line(zoom_rig):
     assert rig.said() == WIDE
 
 
+@pytest.mark.focus
 def test_the_zoom_line_changes_nothing_else_in_the_window(
     zoom_rig, qapp, pump, watch_window
 ):
@@ -2406,16 +2465,21 @@ def test_a_look_queued_before_shutdown_shows_no_removed_dock(
         panels.set_size_class("regular")
 
 
+@pytest.mark.focus
 def test_the_new_dock_takes_no_focus(
-    tmp_path, make_viewer, shown_window, qapp, pump, pump_until
+    tmp_path, make_viewer, shown_window, activate, qapp, pump, pump_until
 ):
     edit = QLineEdit(shown_window)
     edit.setGeometry(5, 5, 80, 20)
     edit.show()
-    shown_window.activateWindow()
+    activate(shown_window)
     edit.setFocus()
     try:
-        assert pump_until(lambda: qapp.focusWidget() is edit, TIMEOUT)
+        assert pump_until(lambda: qapp.focusWidget() is edit, TIMEOUT), (
+            f"focusWindow={QGuiApplication.focusWindow()}, "
+            f"activeWindow={qapp.activeWindow()}, "
+            f"applicationState={qapp.applicationState()}"
+        )
         viewer = make_viewer(tmp_path)
         (dock,) = _docks(shown_window)
         editor = shown_window.panel_manager.lens_editor_dock

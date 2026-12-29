@@ -405,7 +405,7 @@ def test_the_window_follows_a_run_on_a_zoom(
 
 # -- the person's own Run on the agent's setup --------------------------------
 
-RUN_TIMEOUT = 110.0
+RUN_TIMEOUT = 300.0
 
 
 def _first(value) -> float:

@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (  # noqa: E402
     QVBoxLayout,
     QWidget,
 )
+from picture import picture  # noqa: E402
 from shiboken6 import isValid  # noqa: E402
 
 from optiland.optic import Optic  # noqa: E402
@@ -228,7 +229,7 @@ def test_an_edit_of_a_gap_is_shown_at_once(connector, panel):
 
 def _marks(made, column):
     """The colors of the head and of a cell in each column, as painted."""
-    image = made.grab().toImage()
+    image = picture(made)
     grid = made._grid
     head = grid.horizontalHeader()
     places = (
@@ -321,6 +322,7 @@ def test_only_a_double_click_on_a_name_switches(connector, panel):
     panel.hide()
 
 
+@pytest.mark.focus
 def test_the_panel_takes_no_focus(qapp, connector, pump_until):
     holder = QWidget()
     layout = QVBoxLayout(holder)

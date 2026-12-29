@@ -16,8 +16,11 @@ import pytest
 
 import optiland.backend as be
 
+sys.path.append(str(Path(__file__).parent))
 sys.path.append(str(Path(__file__).parent / "viewer"))
 from isolate import isolate_settings  # noqa: E402
+from part import pytest_addoption  # noqa: E402, F401
+from part import pytest_configure as configure_part  # noqa: E402
 
 _collects_between_tests = False
 _teardowns = itertools.count(1)
@@ -30,6 +33,16 @@ with contextlib.suppress(ImportError):
     # optivibe_optiland.main_thread_gc).
     disable()
     _collects_between_tests = True
+
+
+def pytest_configure(config):
+    """Name the marks of these tests and check ``--part``."""
+    config.addinivalue_line(
+        "markers",
+        "focus: needs the keyboard focus, which macOS gives to one process at a "
+        "time; ci/mac_ci.py runs these tests alone",
+    )
+    configure_part(config)
 
 
 @pytest.hookimpl(wrapper=True)

@@ -15,6 +15,7 @@ a window or a connector gets it from a fixture here, which ends them.
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -67,6 +68,36 @@ def qapp():
 
     app = QApplication.instance() or QApplication([])
     yield app
+
+
+@pytest.fixture
+def quitting(qapp, monkeypatch):
+    """A stand-in whose ``aboutToQuit`` the viewers built in this test listen to.
+
+    A program sends that signal once. A test that sends the application's own by
+    hand sends it to everything else in the process too: with QtWebEngine in the
+    process the second time is a segmentation fault in Qt. Only the viewer gets
+    the stand-in; ``QApplication.instance`` itself is left alone.
+    """
+    from PySide6.QtCore import QObject, Signal
+
+    from optivibe_optiland import viewer as viewer_module
+
+    class Quitting(QObject):
+        aboutToQuit = Signal()
+
+    class Application:
+        def instance(self):
+            return stand_in
+
+        def __getattr__(self, name):
+            return getattr(gui.QApplication, name)
+
+    stand_in = Quitting()
+    gui = viewer_module._load_gui()
+    seen = SimpleNamespace(**{**vars(gui), "QApplication": Application()})
+    monkeypatch.setattr(viewer_module, "_load_gui", lambda: seen)
+    yield stand_in
 
 
 def drain_recovery(window) -> None:
@@ -168,6 +199,33 @@ def pump_until(qapp):
             time.sleep(0.005)
 
     return _until
+
+
+@pytest.fixture
+def activate(qapp, pump, pump_until):
+    """Activate a window, after another one was the active one.
+
+    On Windows, offscreen, Qt's record of the focus window can be stale: it names
+    a window while no window is active, and ``activateWindow`` on that window
+    then changes nothing. Nothing is asserted here: the caller's own wait judges.
+    """
+    from PySide6.QtWidgets import QWidget
+
+    def _activate(window) -> None:
+        small = QWidget()
+        try:
+            small.show()
+            small.activateWindow()
+            was_active = pump_until(lambda: qapp.activeWindow() is small, 2.0)
+            window.activateWindow()
+            if was_active:
+                pump_until(lambda: qapp.activeWindow() is window, 2.0)
+        finally:
+            small.close()
+            small.deleteLater()
+            pump()
+
+    return _activate
 
 
 @pytest.fixture

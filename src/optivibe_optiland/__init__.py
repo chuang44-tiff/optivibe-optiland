@@ -7,4 +7,4 @@ Not affiliated with the Optiland project; this package builds on Optiland
 
 from __future__ import annotations
 
-__version__ = "0.0.1"
+__version__ = "0.1.0"

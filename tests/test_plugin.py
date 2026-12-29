@@ -44,7 +44,16 @@ def test_the_manifest_says_who_and_what():
     assert plugin["description"] == project["description"]
     assert plugin["author"] == {"name": "chuang44-tiff"}
     assert plugin["license"] == project["license"] == "MIT"
-    assert "version" not in plugin  # each commit is a version
+    assert plugin["version"] == project["version"]  # an update is a new number
+
+
+def test_no_program_takes_it_for_optilands_own_server():
+    stored = ROOT / "src/optivibe_optiland/first_answers.json"
+    first = json.loads(stored.read_text(encoding="utf-8"))["initialize"]
+    assert first["serverInfo"]["name"] == NAME
+    assert "unofficial" in first["instructions"][:300]
+    assert "UNOFFICIAL" in _read("plugin.json")["description"]
+    assert "UNOFFICIAL" in _readme().split("\n## ")[0]
 
 
 def test_the_marketplace_lists_this_repository():

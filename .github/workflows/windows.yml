@@ -1,0 +1,43 @@
+# The whole test suite on Windows, in parts that run at the same time (tests/part.py). In a private copy a pull request
+# runs only the part that proves that it installs and starts, unless it has the label full-ci.
+name: Windows
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: Windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  tests:
+    # a private copy pays for its minutes: there only pull requests run
+    if: github.event_name != 'push' || !github.event.repository.private
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        part: >-
+          ${{ fromJSON((!github.event.repository.private || contains(github.event.pull_request.labels.*.name, 'full-ci'))
+          && '["tests/viewer --part 1/1", "tests --ignore=tests/viewer --part 1/4", "tests --ignore=tests/viewer --part 2/4", "tests --ignore=tests/viewer --part 3/4", "tests --ignore=tests/viewer --part 4/4"]'
+          || '["tests/mcp/test_launch.py tests/mcp/test_first_answers.py tests/test_plugin.py tests/test_version.py --part 1/1"]') }}
+    env:
+      QT_QPA_PLATFORM: offscreen
+      MPLBACKEND: Agg
+      OMP_NUM_THREADS: 1
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --frozen --extra gui --group dev --python 3.12
+      # one job is the start-up check; the whole suite has five
+      - run: uv run --no-sync pytest -q -n ${{ strategy.job-total == 1 && '2' || 'auto' }} -W ignore ${{ matrix.part }}

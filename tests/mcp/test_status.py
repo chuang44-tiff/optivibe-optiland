@@ -259,7 +259,7 @@ def test_instructions_open_with_the_status_line(tmp_path):
         "If status lists no handle, start with load_lens, new_lens or "
         "list_samples; then describe_lens."
     )
-    assert rest.startswith("Optiland design server. Build, check and save lenses")
+    assert rest.startswith("OptiVibe for Optiland, unofficial: build, check and")
 
 
 def test_commit_reader_uses_only_vcs_info(tmp_path, monkeypatch):

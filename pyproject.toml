@@ -9,8 +9,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "optivibe-optiland"
-version = "0.0.1"
-description = "Unofficial design skill and MCP server for Optiland: end-to-end lens design without writing Python."
+version = "0.1.0"
+description = "OptiVibe for Optiland: agentic lens design, from a written brief to a graded, saved lens while you watch. UNOFFICIAL, not made by the Optiland project."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

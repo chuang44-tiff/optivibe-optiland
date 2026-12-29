@@ -1,30 +1,43 @@
-# optivibe-optiland
+# OptiVibe for Optiland
+
+**Agentic lens design with [Optiland](https://github.com/optiland/optiland).** Give an AI agent a written brief. It picks
+a starting form, optimizes, checks, grades and saves the lens, and you watch it work in Optiland's own window.
+
+> [!IMPORTANT]
+> **This is an UNOFFICIAL project.** It is not made, endorsed or supported by the Optiland project, and its MCP server is
+> **not** Optiland's official one. Optiland has its own MCP server, made by its maintainers
+> ([#1312](https://github.com/optiland/optiland/issues/1312)). Please report problems with this project
+> [here](https://github.com/chuang44-tiff/optivibe-optiland/issues), not to Optiland.
+
+[![Release](https://img.shields.io/github/v/release/chuang44-tiff/optivibe-optiland)](https://github.com/chuang44-tiff/optivibe-optiland/releases)
+[![Linux](https://github.com/chuang44-tiff/optivibe-optiland/actions/workflows/linux.yml/badge.svg?branch=main&event=push)](https://github.com/chuang44-tiff/optivibe-optiland/actions/workflows/linux.yml)
+[![Windows](https://github.com/chuang44-tiff/optivibe-optiland/actions/workflows/windows.yml/badge.svg?branch=main&event=push)](https://github.com/chuang44-tiff/optivibe-optiland/actions/workflows/windows.yml)
+[![macOS](https://github.com/chuang44-tiff/optivibe-optiland/actions/workflows/macos.yml/badge.svg?branch=main&event=push)](https://github.com/chuang44-tiff/optivibe-optiland/actions/workflows/macos.yml)
+[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+![Unofficial](https://img.shields.io/badge/Optiland-UNOFFICIAL-orange)
 
 ![Optiland's window with a Cooke triplet while the assistant optimizes it; the STOP button is red](images/window.png)
 
-You tell an AI assistant what lens you need, and it designs the lens with
-[Optiland](https://github.com/optiland/optiland). You watch it live in Optiland's own window. You can stop a run
-and edit the lens yourself; ask the assistant to go on, and it carries on from your version.
+You can stop an optimizer run and edit the lens yourself; ask the agent to go on, and it carries on from your version.
 
-It also:
+| | |
+|---|---|
+| **From brief to lens** | the agent works through form, glass, optimizing, checks and grading; the design skill holds the method |
+| **You watch and step in** | the lens changes live in Optiland's window, with a STOP button |
+| **Checked, not claimed** | the design skill has the agent verify the lens and grade it row by row against the targets of your brief |
+| **Tolerancing** | sensitivity, inverse and Monte Carlo |
+| **Zoom lenses** | designed over all positions at once, with their table in the window |
+| **Starting designs** | from samples, from a form of the agent's own, or generated with `protolens` (optional, [one more command](INSTALL.md#using-it)) |
+| **Demos** | [each one](demos/README.md) has its brief, every step of the agent, the lens, and a script that measures it again |
 
-- optimizes, opens the aperture step by step, and finds glasses
-- checks that a lens can be made, and grades it against your targets
-- tolerances a lens: sensitivity, inverse and Monte Carlo
-- designs zoom lenses, with a table of all configurations in the window
-- generates starting designs with `protolens` (optional, [one more command](INSTALL.md#using-it))
-
-The [demos](demos/README.md) show what an agent designs on its own from a written task: the task, its work, the
-lens it delivered, and how to run one yourself.
-
-It is an unofficial MCP server with a design skill. It works with the released Optiland from PyPI: no fork, no
-patch.
+It works with the released Optiland from PyPI: no fork, no patch. The agent uses it through a local MCP server.
 
 ## Install in Claude Code
 
 You need [Claude Code](https://code.claude.com/docs/en/setup),
 [`uv`](https://docs.astral.sh/uv/getting-started/installation/) and about 2.5 GB of free disk space; on a Mac,
-Apple silicon and macOS 14 or newer. Then open a new terminal (PowerShell on Windows, Terminal on a Mac):
+Apple silicon and macOS 14 or newer; on Linux, glibc 2.34 or newer, on an ARM processor 2.39 (Ubuntu 24.04 has it). Then
+open a new terminal (PowerShell on Windows, Terminal on a Mac):
 
 ```sh
 claude plugin install optivibe-optiland --marketplace chuang44-tiff/optivibe-optiland
@@ -38,10 +51,12 @@ folder, and try:
 The first start downloads about 2 GB, so the first answer can take several minutes. If Claude stops waiting, ask
 again.
 
-Installing it and finding its tools is tested on Windows. The demos ran on Windows too, from a copy of this
-repository instead of the installed plugin. Not tested yet: a whole design with the installed plugin, or in a
-conversation with you; a Mac; the window opened by the assistant on a real screen (automatic tests on Windows
-only); the desktop app.
+Tested on Windows and on a Mac (M4 Max, macOS 27.2): installing it and finding its tools. On the Mac also the first
+question, and the window opened by the assistant on a real screen. Whole designs ran from a copy of this repository
+instead of the installed plugin: the demos on Windows, and a small three-element lens on the Mac. There the STOP button
+was tested too, pressed by a test program. On Linux (Ubuntu 24.04, ARM, in Docker) the plugin was installed, and its
+server loaded and measured a sample lens for a script. Not tested yet: a whole design with the installed plugin, or in a
+conversation with you; the plugin in Claude Code on Linux beyond installing it; the window on a Linux screen; the desktop app.
 
 [INSTALL.md](INSTALL.md) has the rest: the desktop app, Codex, OpenCode and other programs, help when the tools
 are missing, what it puts on your computer, and how to remove it.
@@ -58,10 +73,21 @@ are missing, what it puts on your computer, and how to remove it.
 
 ## About
 
-- Unofficial: not affiliated with or endorsed by the Optiland project.
+- **OptiVibe** is the name of the author's tools for lens design with AI agents. This one is for Optiland;
+  [optivibe-mcp](https://github.com/chuang44-tiff/optivibe-mcp) is the one for Zemax OpticStudio.
+- **Unofficial:** not affiliated with, endorsed or supported by the Optiland project. It is not on PyPI or in the MCP
+  Registry on purpose, so that nobody takes it for Optiland's own server.
 - Builds on Optiland's own experimental MCP server
   ([#1312](https://github.com/optiland/optiland/issues/1312)); pieces may be offered upstream
   ([#1307](https://github.com/optiland/optiland/issues/1307)), and Optiland's maintainers decide.
-- Written with AI assistants; before each merge a second AI model reviewed the code and the tests passed. The
-  tests pass on Windows and Linux.
+- Written with AI assistants; a second AI agent reviews each change, and the tests run before each merge. The
+  whole test suite runs on Linux, Windows and macOS for every change. On macOS six tests fail for
+  [known reasons](ci/mac-known-failures.txt); its badge is green when nothing else does.
+- What changed in each version: [CHANGELOG.md](CHANGELOG.md).
 - Early development. Licence: [MIT](LICENSE).
+
+## Help wanted
+
+Try it on a lens of yours and [tell us](https://github.com/chuang44-tiff/optivibe-optiland/issues/new/choose) what the
+agent got right, where it went wrong, and which answer of a tool surprised you. A report that it works on another system
+is useful too. Pull requests are welcome: [CONTRIBUTING.md](CONTRIBUTING.md).

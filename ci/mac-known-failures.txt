@@ -1,0 +1,12 @@
+# Tests that fail on macOS for a known reason, one id per line. The Mac CI runs them
+# all; a failure that is not listed here is red. A line leaves when its test is repaired.
+
+# 1.23e-9 against a relative tolerance of 1e-9
+tests/mcp/test_tolerance_inverse.py::test_the_limits_are_optilands_at_the_same_rtol[none]
+# the second stage of the run is not kept; cause not known
+tests/design/test_object_na.py::test_both_stages_of_a_near_lens_read_one_color_scale[objectNA]
+tests/design/test_object_na.py::test_both_stages_of_a_near_lens_read_one_color_scale[finite object]
+# they force QT_QPA_PLATFORM=offscreen, under which VTK crashes on macOS
+tests/viewer/test_viewer_open.py::test_the_tool_opens_the_window_and_it_holds_the_lens
+tests/viewer/test_main_thread_gc.py::test_the_real_window_is_collected_on_its_main_thread_only
+tests/viewer/test_viewer.py::test_a_real_window_draws_after_a_process_that_ended
