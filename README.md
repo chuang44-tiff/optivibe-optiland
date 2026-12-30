@@ -3,6 +3,9 @@
 **Agentic lens design with [Optiland](https://github.com/optiland/optiland).** Give an AI agent a written brief. It picks
 a starting form, optimizes, checks, grades and saves the lens, and you watch it work in Optiland's own window.
 
+OptiVibe began with Zemax OpticStudio, and that version goes on:
+**[OptiVibe for Zemax OpticStudio](https://github.com/chuang44-tiff/optivibe-mcp)**.
+
 > [!IMPORTANT]
 > **This is an UNOFFICIAL project.** It is not made, endorsed or supported by the Optiland project, and its MCP server is
 > **not** Optiland's official one. Optiland has its own MCP server, made by its maintainers
@@ -15,6 +18,12 @@ a starting form, optimizes, checks, grades and saves the lens, and you watch it 
 [![macOS](https://github.com/chuang44-tiff/optivibe-optiland/actions/workflows/macos.yml/badge.svg?branch=main&event=push)](https://github.com/chuang44-tiff/optivibe-optiland/actions/workflows/macos.yml)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 ![Unofficial](https://img.shields.io/badge/Optiland-UNOFFICIAL-orange)
+
+<p align="center">
+  <img src="images/optivibe-optiland.gif" width="480" alt="A 43-second film: one command installs the plugin; a written brief goes in; the agent's tool calls run by under Optiland's own window, where the lens takes shape; every target of the brief is met">
+</p>
+
+One unattended run on a Mac, sped up: a 25 mm f/2.8 machine-vision lens in 9.5 minutes, for $2.17 at API prices.
 
 ![Optiland's window with a Cooke triplet while the assistant optimizes it; the STOP button is red](images/window.png)
 
