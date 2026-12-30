@@ -197,12 +197,12 @@ def test_a_lens_that_aims_keeps_its_config(session, mode, zoom):
     assert _about_aiming(result) == []
 
 
-def test_a_telecentric_lens_keeps_its_aiming(session):
-    """Mutation: the telecentric flag not asked."""
+def test_a_telecentric_lens_gets_real_aiming_too(session):
+    """Mutation: the lens with the telecentric flag left on its own aiming."""
     result = session.load_lens(sample="UVProjectionLens")
     assert session._get(result["handle"]).obj_space_telecentric
-    assert _mode(session, result["handle"]) == "paraxial"
-    assert _about_aiming(result) == []
+    assert _mode(session, result["handle"]) == "robust"
+    assert _about_aiming(result) == [ON]
 
 
 def test_a_wide_lens_reads_its_spot_straight_after_load(session, tmp_path):

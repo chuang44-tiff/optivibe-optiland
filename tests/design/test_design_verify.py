@@ -7,12 +7,14 @@ from types import MappingProxyType
 import numpy as np
 import pytest
 
+import optiland.backend as be
 import optiland.samples
 from optiland.diagnostics import check_system
 from optiland.fileio import load_optiland_file, save_optiland_file
 from optiland.materials import AbbeMaterial, IdealMaterial
 from optiland.optic import Optic
 from optiland.physical_apertures import RadialAperture
+from optiland.samples.lithography import UVProjectionLens
 from optiland.samples.objectives import CookeTriplet
 from optiland.samples.telescopes import HubbleTelescope
 
@@ -774,19 +776,72 @@ def test_trace_failure_emits_no_air_checks():
     assert [c.name for c in control] == ["edge_thickness_air_s2"]
 
 
-@pytest.mark.parametrize("sample_name", sorted(optiland.samples.__all__))
+# set as telecentric in object space, which its stop does not make it: it has a
+# test of its own below
+_APART = "UVProjectionLens"
+
+
+@pytest.mark.parametrize("sample_name", sorted(set(optiland.samples.__all__) - {_APART}))
 def test_no_sample_gains_an_air_check(sample_name):
-    # Every sample in optiland.samples.__all__.
-    # Mutation: any of the above off by a sign. Measured on all 25 samples:
-    # no refractive sample has an air-space edge <= 0 or a non-finite one,
-    # and the reflective samples must add nothing either. One test per sample
-    # so the -n 8 scheduler spreads the 25 full system traces instead of one
+    # Every sample in optiland.samples.__all__ but the one above, so that a new
+    # one is covered. Mutation: any of the above off by a sign. Measured on the
+    # 24 others: no refractive sample has an air-space edge <= 0 or a non-finite
+    # one, and the reflective samples must add nothing either. One test per sample
+    # so the -n 8 scheduler spreads the 24 full system traces instead of one
     # worker holding a minute-long straggler (the wall-clock-budgeted
     # ramp tests share this machine).
     report = verify_system(getattr(optiland.samples, sample_name)())
     assert not any(
         c.name.startswith("edge_thickness_air_") for c in report.checks
     ), sample_name
+
+
+def _parallel_beam_sizes(lens):
+    """The semi-diameters of the beam that the lens's own aiming launches."""
+    sizes = {}
+    for hy in (0.0, 0.7, 1.0):
+        lens.trace(
+            Hx=0.0,
+            Hy=hy,
+            wavelength=lens.primary_wavelength,
+            num_rays=64,
+            distribution="ring",
+        )
+        x = np.asarray(be.to_numpy(lens.surfaces.x)).reshape(len(lens.surfaces), -1)
+        y = np.asarray(be.to_numpy(lens.surfaces.y)).reshape(len(lens.surfaces), -1)
+        for k in range(1, len(lens.surfaces) - 1):
+            heights = np.hypot(x[k], y[k])
+            assert np.isfinite(heights).all() and heights.max() > 0.0, (hy, k)
+            sizes[k] = max(sizes.get(k, 0.0), float(heights.max()))
+    return sizes
+
+
+def test_the_telecentric_sample_fails_on_the_beam_through_its_stop():
+    # This sample was refused when the samples above were measured. Its stop
+    # does not make it telecentric, and the beam that fills the stop is wider
+    # than the edges allow; the parallel beam of the setting is not. Mutations:
+    # the telecentric warning out; the sizes taken from the lens's own aiming;
+    # the sign of a sag.
+    report = verify_system(UVProjectionLens())
+    assert report.verdict == "fail", report.why
+    assert sorted(c.name for c in _failed(report)) == sorted(
+        [
+            "edge_thickness_s31",
+            "edge_thickness_s33",
+            "edge_thickness_s35",
+            "edge_thickness_s37",
+            "edge_thickness_air_s28",
+        ]
+    )
+    assert any(w.startswith("telecentric:") for w in report.warnings)
+
+    lens = UVProjectionLens()
+    assert lens.ray_tracer.ray_aiming_config["mode"] == "paraxial"
+    sizes = _parallel_beam_sizes(lens)
+    slabs = design_verify._glass_slabs(lens)
+    glass = design_verify._thickness_checks(lens, slabs, sizes)[0]
+    assert [c.name for c in glass if c.verdict != "pass"] == []
+    assert design_verify._air_space_checks(lens, sizes) == []
 
 
 def test_front_stop_on_object_side_air_not_judged():

@@ -251,8 +251,8 @@ def test_on_a_zoom_the_position_asked_for_is_measured(session):
 
 # --- ray aiming --------------------------------------------------------------
 
-# The UV projection sample is telecentric in object space, which evaluate and
-# grade refuse, so it is measured and compared through the helpers they use.
+# The UV projection sample, measured and compared through the helpers that
+# evaluate and grade use.
 UV = SystemSpec(
     aperture_type="objectNA",
     aperture_value=0.133,

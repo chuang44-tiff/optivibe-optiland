@@ -994,48 +994,28 @@ def test_save_candidate_grades_a_near_lens(near):
     assert _distance(session, handle) == D
 
 
-# --- the tools that do not take a near object -------------------------------------
-
-
-def _unchanged_after_refusal(session, handle, call, fix):
-    held = list(session._lenses)
-    before = json.dumps(session._get(handle).to_dict(), default=str)
-    with pytest.raises(ValueError) as info:
-        call()
-    text = str(info.value)
-    assert text.startswith("[unsupported_system] "), text
-    assert fix in text
-    assert list(session._lenses) == held
-    assert json.dumps(session._get(handle).to_dict(), default=str) == before
+# --- temperature and scale of a near object ----------------------------------------
 
 
 @pytest.mark.parametrize("field_type", ["angle", "object_height"])
-def test_lens_at_temperature_refuses_a_near_object(tmp_path, field_type):
-    """Mutation: the refusal dropped."""
+def test_lens_at_temperature_holds_a_near_object(tmp_path, field_type):
+    """Mutation: the distance expands with the mount."""
     session = DesignSession(tmp_path)
     handle = session._store(_relay(field_type))["handle"]
-    # 500 degrees is out of range: the object is looked at before any argument
-    _unchanged_after_refusal(
-        session,
-        handle,
-        lambda: session.lens_at_temperature(handle, 500.0),
-        "Fix: tell the user that a lens for a near object cannot be taken to "
-        "another temperature yet",
-    )
+    warm = _strict(session.lens_at_temperature(handle, 40.0))
+    assert _distance(session, warm["handle"]) == pytest.approx(D, abs=0.01)
 
 
 @pytest.mark.parametrize("field_type", HEIGHT_TYPES)
-def test_scale_lens_refuses_a_near_object_with_fields_by_height(tmp_path, field_type):
-    """Mutation: the refusal dropped."""
+def test_scale_lens_scales_the_field_heights_of_a_near_object(tmp_path, field_type):
+    """Mutation: the heights left."""
     session = DesignSession(tmp_path)
     handle = session._store(_relay(field_type))["handle"]
-    _unchanged_after_refusal(
-        session,
-        handle,
-        lambda: session.scale_lens(handle, 100.0),
-        "Fix: scale it with the object at infinity or with fields by angle, then set "
-        "the distance and the fields",
-    )
+    f2 = _number(session._get(handle).paraxial.f2())
+    _strict(session.scale_lens(handle, 2 * f2))
+    lens = session._get(handle)
+    assert _number(lens.fields.max_field) == pytest.approx(2 * FULL[field_type])
+    assert _distance(session, handle) == pytest.approx(2 * D)
 
 
 def test_scale_lens_scales_a_near_lens_with_fields_by_angle(tmp_path):
@@ -1050,11 +1030,15 @@ def test_scale_lens_scales_a_near_lens_with_fields_by_angle(tmp_path):
 
     spot, distortion, distance = measured()
     f2 = _number(session._get(handle).paraxial.f2())
-    _strict(session.scale_lens(handle, 2 * f2))
+    result = _strict(session.scale_lens(handle, 2 * f2))
     after = measured()
     assert after[0] == pytest.approx(2 * spot, rel=1e-5)
     assert after[1] == pytest.approx(distortion, abs=1e-6)
     assert after[2] == pytest.approx(2 * distance)
+    assert (
+        "object_scaled: the object distance was scaled too: 92.5939 -> 185.188 mm. "
+        "Set the brief's own distance."
+    ) in result["warnings"]
 
 
 @pytest.mark.parametrize("field_type", ["angle", "paraxial_image_height"])

@@ -38,9 +38,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.root.is_dir():
         parser.error(f"--root is not a directory: {args.root}")
 
+    from optivibe_optiland import compile_ahead
     from optivibe_optiland.server import create_server
 
-    create_server(args.root).run()
+    server = create_server(args.root)
+    compile_ahead.start()  # after it: the server's own imports come first
+    server.run()
     return 0
 
 

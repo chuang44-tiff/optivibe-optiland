@@ -14,6 +14,11 @@ runners build Optiland's ``MultiConfigTolerancing``, which applies every
 tolerance with the same deviation to all of them. Each operand then stands on
 one position, and each position is refocused by itself.
 
+Optiland 0.7.1 takes a lens with a near object for folded when a tolerance moves
+and tilts surface 1, so a flat surface without power stands between the two while
+a trial is traced (see :class:`_NearObject`). The way can go once Optiland takes
+such a lens.
+
 It computes on whatever backend is active; the caller holds NumPy. It imports
 no ``mcp`` and nothing from the tool layer. Importing it registers the operands
 ``rms_wavefront_all`` and ``rms_spot_all`` in Optiland's ``operand_registry``.
@@ -30,11 +35,17 @@ import optiland.backend as be
 from optiland import operand_registry
 from optiland.distribution import SobolDistribution
 from optiland.multiconfig import MultiConfiguration
-from optiland.paraxial_path import require_global_z_geometry
-from optiland.tolerancing import Tolerancing, TruncatedNormal
+from optiland.paraxial_path import (
+    UnsupportedParaxialGeometryError,
+    require_global_z_geometry,
+)
+from optiland.tolerancing import Tolerancing as OptilandTolerancing
+from optiland.tolerancing import TruncatedNormal
 from optiland.tolerancing.inverse_sensitivity import InverseSensitivity
 from optiland.tolerancing.monte_carlo import MonteCarlo
-from optiland.tolerancing.multiconfig import MultiConfigTolerancing
+from optiland.tolerancing.multiconfig import (
+    MultiConfigTolerancing as OptilandMultiConfigTolerancing,
+)
 from optiland.tolerancing.registry import tolerance_registry
 from optiland.tolerancing.sensitivity_analysis import SensitivityAnalysis
 
@@ -68,6 +79,11 @@ _INVERSE_MAX_ITER = 50
 # start was too loose for the search to resolve it.
 _FAR_BELOW_START = 1e-4
 _REASON_LENGTH = 200
+# Said in front of Optiland's words; it has to fit into a reason of an inverse row.
+_OBJECT_BEHIND = (
+    "the object lies on or behind the first surface, where Optiland takes a lens "
+    "for folded as soon as a tolerance moves a surface at the front; its words: "
+)
 _INVERSE_COLUMNS = (
     "inverse_minus",
     "inverse_plus",
@@ -152,6 +168,132 @@ def _finite_values(rows: list[dict[str, Any]], column: str) -> np.ndarray:
     """Return the finite values of one result column; NaN and +-inf are left out."""
     values = _array(rows, column)
     return values[np.isfinite(values)]
+
+
+def _vertex_z(lens: Optic, index: int) -> float:
+    """Return the z of the vertex of one surface."""
+    return float(np.ravel(be.to_numpy(lens.surfaces[index].geometry.cs.z))[0])
+
+
+def _object_gap(lens: Optic) -> float:
+    """Return the z of the vertex of surface 1 minus that of the object."""
+    return _vertex_z(lens, 1) - _vertex_z(lens, 0)
+
+
+@contextlib.contextmanager
+def _absolute_positions(lens: Optic) -> Iterator[None]:
+    """Add or remove a surface without Optiland placing the others anew.
+
+    In the absolute mode it moves no other surface and asks nothing about the
+    axis.
+
+    Args:
+        lens: The lens; its factory has its own mode back afterwards.
+
+    Yields:
+        Nothing.
+    """
+    factory = lens.surfaces.surface_factory
+    own = factory.use_absolute_cs
+    factory.use_absolute_cs = True
+    try:
+        yield
+    finally:
+        factory.use_absolute_cs = own
+
+
+class _NearObject:
+    """Keep a near-object lens on its axis while a trial is traced.
+
+    Optiland reads the axis of such a lens off the line from the object's vertex to
+    that of surface 1. A flat surface in the object's medium, half way between the
+    two, keeps that line on the axis whatever the tolerances do to surface 1. It
+    goes in after the tolerances of a trial are applied and comes out before they
+    are taken back, so each of them is made, named, applied and taken back with the
+    user's surface numbers.
+
+    Args:
+        *args: What the Tolerancing below takes.
+        **kwargs: The same.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        """Start with no surface put in."""
+        super().__init__(*args, **kwargs)
+        self._shielded: list[Optic] = []
+
+    def _lenses(self) -> list[Optic]:
+        """Return the lens, or on a zoom that of every position."""
+        return getattr(self, "configurations", [self.optic])
+
+    @contextlib.contextmanager
+    def _naming_the_object(self) -> Iterator[None]:
+        """Say what an object on or behind surface 1 means for a folded refusal.
+
+        Yields:
+            Nothing.
+
+        Raises:
+            ValueError: In place of Optiland's refusal, with its words last, while
+                a lens of the run has such an object at a finite distance.
+        """
+        try:
+            yield
+        except UnsupportedParaxialGeometryError as exc:
+            gaps = map(_object_gap, self._lenses())
+            if any(math.isfinite(gap) and gap <= 0 for gap in gaps):
+                raise ValueError(f"{_OBJECT_BEHIND}{exc}") from exc
+            raise
+
+    def apply_compensators(self) -> dict[str, float]:
+        """Put the flat surface in, then apply the compensators.
+
+        It goes into each lens whose object stands in front of surface 1 and is
+        not at infinity.
+
+        Returns:
+            What Optiland's ``apply_compensators`` returns.
+        """
+        if not self._shielded:
+            for lens in self._lenses():
+                if 0 < _object_gap(lens) < math.inf:
+                    middle = (_vertex_z(lens, 0) + _vertex_z(lens, 1)) / 2
+                    with _absolute_positions(lens):
+                        lens.surfaces.add(
+                            index=1,
+                            surface_type="standard",
+                            radius=be.inf,
+                            z=middle,
+                            material=lens.surfaces[0].material_post,
+                        )
+                    self._shielded.append(lens)
+        with self._naming_the_object():
+            return super().apply_compensators()
+
+    def evaluate(self) -> list[float]:
+        """Evaluate the operands.
+
+        Returns:
+            What Optiland's ``evaluate`` returns.
+        """
+        with self._naming_the_object():
+            return super().evaluate()
+
+    def reset(self) -> None:
+        """Take the flat surfaces out, then take the tolerances back."""
+        while self._shielded:
+            lens = self._shielded.pop()
+            with _absolute_positions(lens):
+                lens.surfaces.remove(1)
+        super().reset()
+
+
+class Tolerancing(_NearObject, OptilandTolerancing):
+    """Optiland's ``Tolerancing``, with :class:`_NearObject`."""
+
+
+class MultiConfigTolerancing(_NearObject, OptilandMultiConfigTolerancing):
+    """Optiland's ``MultiConfigTolerancing``, with :class:`_NearObject`."""
 
 
 class RefocusCompensator:
@@ -500,7 +642,8 @@ def _build(
         table: Tolerance type to its limits, or None for no table.
         table_surfaces: The surfaces the table is restricted to, None for all.
         make: Builds the empty Tolerancing from the lens, or with ``positions``
-            from their ``MultiConfiguration``; None for Optiland's own.
+            from their ``MultiConfiguration``; None for :class:`Tolerancing` or
+            :class:`MultiConfigTolerancing`.
         positions: The lenses of the positions of a zoom, ``optic`` first, for a
             run that tolerances them as one lens; None for a plain lens.
         names: The names of the positions, as many as ``positions``.

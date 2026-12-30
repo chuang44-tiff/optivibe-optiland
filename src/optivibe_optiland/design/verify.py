@@ -9,7 +9,8 @@ air-space clearance between elements, the match against a ``SystemSpec``).
 
 Supported: the object at infinity or at a finite distance, fields by angle, paraxial
 image height, object height or real image height, ``EPD``, ``imageFNO`` or
-``objectNA`` aperture.
+``objectNA`` aperture. A lens set as telecentric in object space needs an
+``objectNA`` aperture and fields that are not by angle.
 """
 
 from __future__ import annotations
@@ -48,6 +49,8 @@ __all__ = [
     "in_air",
     "largest_semi_diameters",
     "object_distance",
+    "scope_refusal",
+    "telecentric_problems",
     "trace_beams",
     "traced_semi_diameters",
     "verify_system",
@@ -57,6 +60,14 @@ __all__ = [
 _FIELD_FRACTIONS: tuple[float, ...] = (0.0, 0.7, 1.0)
 _RING_RAYS = 36
 _HEXAPOLAR_RINGS = 8
+# the angle in degrees from which a telecentric setting does not hold
+_TELECENTRIC_ANGLE = 0.1
+# said before the reason when that setting does not hold and an edge fails; it
+# names no beam: a size can be of the paraxial aiming or given from outside
+_TELECENTRIC_EDGES = (
+    "the lens is set as telecentric in object space, but its stop does not make it "
+    "so; settle that first (see the telecentric warning): "
+)
 _SCOPE = (
     "the supported scope (angle, paraxial image height, object height or real image "
     "height fields, and an EPD, imageFNO or objectNA aperture)"
@@ -193,12 +204,12 @@ def _scope_problems(lens: Optic, system: SystemSpec | None = None) -> list[str]:
         problems.append(f"aperture type {ap_type} is not EPD, imageFNO or objectNA")
     elif ap_type == "objectNA" and not _na_in_range(lens):
         problems.append("the objectNA value must be above 0 and below 1")
-    # real ray aiming launches another cone than such a lens has, so the sizes
-    # the checks take from it are not those of its beam
-    if lens.obj_space_telecentric:
-        problems.append("telecentric object space is not supported")
+    problems.extend(telecentric_problems(lens))
     if lens.object_surface is None:
         problems.append("the lens has no object surface")
+        return problems
+    if len(lens.surfaces.surfaces) < 2:
+        problems.append("the lens has fewer than two surfaces")
         return problems
     distance = object_distance(lens)
     if not distance > 0.0:
@@ -212,6 +223,98 @@ def _scope_problems(lens: Optic, system: SystemSpec | None = None) -> list[str]:
     if of_na and not in_air(lens, lens.object_surface.material_post):
         problems.append("objectNA needs air in object space")
     return problems
+
+
+def telecentric_problems(lens: Optic) -> list[str]:
+    """Say what Optiland cannot trace on a lens set as telecentric in object space.
+
+    Args:
+        lens: The lens. It is not modified.
+
+    Returns:
+        One text per thing Optiland does not allow with the setting; empty for a
+        lens without it, and an aperture or a field definition that is None is not
+        asked.
+    """
+    if not lens.obj_space_telecentric:
+        return []
+    problems = []
+    if lens.aperture is not None and lens.aperture.ap_type != "objectNA":
+        problems.append(
+            "a lens set as telecentric in object space needs an objectNA aperture"
+        )
+    if type(lens.fields.field_definition).__name__ == "AngleField":
+        problems.append(
+            "a lens set as telecentric in object space cannot have its fields by angle"
+        )
+    return problems
+
+
+def _telecentric_note(lens: Optic) -> str | None:
+    """Say when a lens set as telecentric in object space is not made so by its stop.
+
+    With real ray aiming the stop decides where the chief ray leaves the object,
+    not the setting.
+
+    Args:
+        lens: The lens. It is not modified.
+
+    Returns:
+        The ``telecentric`` warning, or None. A lens without the setting is not
+        traced, and a chief ray that raises, is not finite or does not reach the
+        image with intensity says nothing.
+    """
+    if not lens.obj_space_telecentric:
+        return None
+    try:
+        aimed = copy.deepcopy(lens)
+        aimed.ray_tracer.set_aiming("robust")
+        primary = float(aimed.primary_wavelength)
+    except Exception:  # noqa: BLE001 - a warning, never the check's failure
+        return None
+    largest = 0.0
+    for frac in _FIELD_FRACTIONS[1:]:
+        try:
+            rays = aimed.trace_generic(
+                Hx=0.0, Hy=frac, Px=0.0, Py=0.0, wavelength=primary
+            )
+            if not _bundle_state(rays)[0].all():
+                continue
+            start = aimed.surfaces
+            sine = math.hypot(_arr(start.L[0])[0], _arr(start.M[0])[0])
+        except Exception:  # noqa: BLE001 - told by the traces of the check
+            continue
+        if math.isfinite(sine):
+            largest = max(largest, math.degrees(math.asin(min(1.0, sine))))
+    if not largest > _TELECENTRIC_ANGLE:
+        return None
+    return (
+        "telecentric: the lens is set as telecentric in object space, but its stop "
+        "does not make it so: a chief ray leaves the object at "
+        f"{largest:.2f} degrees from the axis. With real ray aiming the stop "
+        "decides, not the setting. Move the stop to where rays that leave the object "
+        "parallel to the axis cross it, or tell the user that the setting does not "
+        "hold."
+    )
+
+
+def scope_refusal(lens: Optic, system: SystemSpec | None = None) -> str | None:
+    """Say why ``verify_system`` cannot check a lens at all.
+
+    Nothing is traced. A field type that is not the task's is not asked here:
+    ``verify_system`` judges it itself.
+
+    Args:
+        lens: A lens with an aperture, fields, wavelengths and a primary one. It
+            is not modified.
+        system: What the lens must match, of which the aperture type is read.
+
+    Returns:
+        The reason ``verify_system`` answers "refused" with, or None for a lens
+        inside the supported scope.
+    """
+    problems = _scope_problems(lens, system)
+    return f"outside {_SCOPE}: " + "; ".join(problems) if problems else None
 
 
 class _Traces:
@@ -551,6 +654,8 @@ class Beams:
         height_note: The ``image_height`` warning, when a field by real image
             height lands at another height or cannot be checked; else None, also
             when a trace failed.
+        telecentric_note: The ``telecentric`` warning, when the stop of a lens
+            set as telecentric in object space does not make it so; else None.
     """
 
     failures: tuple[Check, ...]
@@ -558,6 +663,7 @@ class Beams:
     radii: Mapping[int, float] | None
     aiming_note: str | None
     height_note: str | None = None
+    telecentric_note: str | None = None
 
 
 def _beams(lens: Optic) -> Beams:
@@ -584,6 +690,7 @@ def _beams(lens: Optic) -> Beams:
         None if radii is None else MappingProxyType(dict(radii)),
         aiming_note,
         None if traces.failures else _height_note(lens),
+        _telecentric_note(lens),
     )
 
 
@@ -1164,9 +1271,8 @@ def verify_system(
     aiming, and when no ray of it is lost, the sizes are those of that trace, also
     where the paraxial beam is wider; when an aperture or a surface stops some of
     its rays, each surface has the larger of its two sizes. When that trace fails,
-    the sizes are those of the paraxial aiming and the last warning, ``real_aiming``,
-    says so. Every other check and the vignetted share come from the lens's own
-    aiming.
+    the sizes are those of the paraxial aiming and the warning ``real_aiming`` says
+    so. Every other check and the vignetted share come from the lens's own aiming.
 
     Args:
         lens: The lens to verify.
@@ -1198,9 +1304,8 @@ def verify_system(
             MappingProxyType({}),
         )
 
-    problems = _scope_problems(lens, system)
-    if problems:
-        why = f"outside {_SCOPE}: " + "; ".join(problems)
+    why = scope_refusal(lens, system)
+    if why is not None:
         return SystemReport(
             "refused",
             why,
@@ -1285,8 +1390,14 @@ def verify_system(
         warns.append(beams.aiming_note)
     if beams.height_note is not None:
         warns.append(beams.height_note)
+    if beams.telecentric_note is not None:
+        warns.append(beams.telecentric_note)
 
     verdict, why = _verdict(checks)
+    if beams.telecentric_note is not None and any(
+        c.name.startswith("edge_thickness") and c.verdict == "fail" for c in checks
+    ):
+        why = _TELECENTRIC_EDGES + why
     semi = MappingProxyType(dict(sorted((radii or {}).items())))
     return SystemReport(
         verdict,

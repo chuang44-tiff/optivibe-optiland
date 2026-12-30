@@ -58,8 +58,9 @@ folder, and try:
 > Load the sample Cooke triplet and tell me its focal length and f-number. Then open the window.
 
 The first start downloads about 2 GB, so the first answer can take several minutes. If Claude stops waiting, ask
-again. After an installation or an update, the first drawing in the window takes about half a minute, more on a
-slower computer. Wait for it before you or the assistant change the lens, or it starts over.
+again. At the first start after an installation or an update, the server also prepares Optiland's ray tracing in the
+background, for about a minute, longer on a slower computer. The first drawing or spot size can take half a minute or
+more if it comes before that is done.
 
 Tested on Windows and on a Mac (M4 Max, macOS 27.2): installing it and finding its tools. On the Mac also the first
 question, and the window opened by the assistant on a real screen. Whole designs ran from a copy of this repository
@@ -76,11 +77,11 @@ are missing, what it puts on your computer, and how to remove it.
 ## Limits
 
 - **No mirrors or folded beams.** Such a lens can be loaded and drawn, but not designed.
-- **Near objects** (machine vision, macro) can be verified, graded and optimized, and the working f-number is
-  measured. No change of temperature, and no scaling while the field is a height.
-- **Aperture** as entrance pupil diameter, f-number or, for a near object, numerical aperture on the object side;
-  lenses telecentric on the object side cannot be designed. With a stop size, a lens can only be drawn until it
-  gets one of the three.
+- **Near objects** (machine vision, macro) can be verified, graded, optimized, toleranced, scaled and taken to
+  another temperature, and the working f-number is measured. A zoom has one object distance for all positions.
+  A lens telecentric on the object side is designed with its stop behind the front group.
+- **Aperture** as entrance pupil diameter, f-number or, for a near object, numerical aperture on the object side.
+  With a stop size, a lens can only be drawn until it gets one of the three.
 - **A lens for the axis alone**, such as a collimator, can be verified and optimized, but not evaluated or graded.
 
 ## About

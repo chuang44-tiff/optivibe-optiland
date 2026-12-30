@@ -89,6 +89,7 @@ from optivibe_optiland.design.optimize import (
     merit_no_worse,
     optimize_and_verify,
 )
+from optivibe_optiland.design.vignetting import vignetting_warnings
 from optivibe_optiland.design.zoom import (
     Zoom,
     ZoomFileError,
@@ -188,6 +189,12 @@ _TRAIL_TRIES = 100
 _NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _LABEL_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _SHA_RE = re.compile(r"[0-9a-f]{64}")
+# A radius or thickness sent as text: a plain decimal number, and an "mm" after
+# it that only the refusal reads.
+_NUMBER_TEXT_RE = re.compile(
+    r"\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)\s*(mm\s*)?",
+    re.ASCII | re.IGNORECASE,
+)
 _RESERVED_STEMS = frozenset(
     ["con", "prn", "aux", "nul"]
     + [f"com{n}" for n in range(1, 10)]
@@ -289,6 +296,13 @@ _FLOOR_KEYS = (
     "min_center_air",
     "min_edge_air",
 )
+# evaluate's and grade's names for the four floors, the same quantities in mm
+_FLOOR_OTHER_NAMES = {
+    "min_center_glass": "min_center_glass_mm",
+    "min_edge_glass": "min_edge_glass_mm",
+    "min_center_air": "min_center_air_mm",
+    "min_edge_air": "min_edge_air_mm",
+}
 _FLOOR_WEIGHT_FACTOR = 100
 # The capped floors of a single optimize with a default merit weigh the merit's
 # own weight times this, by its kind; a wavefront merit is in waves and larger.
@@ -676,10 +690,31 @@ _AIMING_ON = (
 )
 
 
+_TELECENTRIC_OFF = (
+    "telecentric: the setting of a telecentric object space is off now: Optiland "
+    "has it only with objectNA and fields by height. With real ray aiming the stop "
+    "decides anyway."
+)
+
+
+def _end_telecentric(lens: Optic) -> list[str]:
+    """Take a telecentric object space off a lens Optiland cannot trace with it.
+
+    Args:
+        lens: The lens with its new aperture and fields, always a copy; changed
+            in place.
+
+    Returns:
+        The warning that says so, or nothing when the setting stays or was off.
+    """
+    if not design_verify.telecentric_problems(lens):
+        return []
+    lens.fields.set_telecentric(False)
+    return [_TELECENTRIC_OFF]
+
+
 def _real_aiming(lens: Optic) -> list[str]:
     """Put real ray aiming on a loaded lens that came with paraxial aiming.
-
-    A lens telecentric in object space keeps its own: the tools refuse it.
 
     Args:
         lens: The lens just loaded; changed in place.
@@ -687,8 +722,6 @@ def _real_aiming(lens: Optic) -> list[str]:
     Returns:
         The warning that says so, or nothing when the lens keeps its aiming.
     """
-    if lens.obj_space_telecentric:
-        return []
     if lens.ray_tracer.ray_aiming_config["mode"] != "paraxial":
         return []
     lens.ray_tracer.set_aiming("robust")
@@ -830,9 +863,10 @@ def _index(name: str, value: Any) -> int:
 def _length(name: str, value: Any, *, allow_infinite: bool = False) -> float:
     """Return a radius or thickness as a float, or raise a refusal naming it.
 
-    ``value`` is a number, or "Infinity"/"-Infinity" (what ``describe_lens``
-    writes for an infinite value), which ``allow_infinite`` decides on. A
-    ``bool`` is refused: it would coerce silently to 1.0 or 0.0 mm.
+    ``value`` is a number, the text of a plain decimal number (without a unit),
+    or "Infinity"/"-Infinity" (what ``describe_lens`` writes for an infinite
+    value), which ``allow_infinite`` decides on. A ``bool`` is refused: it would
+    coerce silently to 1.0 or 0.0 mm.
     """
     if isinstance(value, bool):
         raise refuse(Refusal.BAD_INPUT, f"{name} must be a number, got {value!r}.")
@@ -842,11 +876,29 @@ def _length(name: str, value: Any, *, allow_infinite: bool = False) -> float:
         elif value == "-Infinity":
             number = -math.inf
         else:
-            raise refuse(
-                Refusal.BAD_INPUT,
-                f"{name} must be a number, or the string 'Infinity' or "
-                f"'-Infinity', got {value!r}.",
-            )
+            fix = "send a plain number in mm, such as 12.5, without a unit"
+            or_infinity = ""
+            if allow_infinite:
+                fix += ', or "Infinity"'
+                or_infinity = ", or the string 'Infinity'"
+            match = _NUMBER_TEXT_RE.fullmatch(value)
+            number = float(match[1]) if match else 0.0
+            if math.isinf(number):
+                raise refuse(
+                    Refusal.OUT_OF_RANGE,
+                    f"{name} is too large to be a number.",
+                    fix=fix,
+                )
+            if match is None or match[2]:
+                if match:
+                    # + 0.0 turns -0.0 into 0.0; repr keeps every digit.
+                    plain = repr(number + 0.0).removesuffix(".0")
+                    fix = f"send {plain}, without the unit"
+                raise refuse(
+                    Refusal.BAD_INPUT,
+                    f"{name} must be a number{or_infinity}, got {value!r}.",
+                    fix=fix,
+                )
     else:
         try:
             number = float(be.to_numpy(value))
@@ -1116,7 +1168,7 @@ def _material_value(
     ``value`` is "air" (any case), a glass name such as "N-BK7",
     [name, catalog] such as ["N-BK7", "schott"], or [name, author] for a
     material with several data sets, such as ["Ge", "Burnett"]. "air" takes no
-    catalog: ["air", catalog] is refused.
+    catalog: ["air", catalog] is refused. A list of one name is that name.
 
     Args:
         value: The material argument.
@@ -1127,6 +1179,12 @@ def _material_value(
     Returns:
         The material, ready for ``optic.updater.set_material``.
     """
+    if (
+        isinstance(value, list | tuple)
+        and len(value) == 1
+        and isinstance(value[0], str)
+    ):
+        value = value[0]
     if isinstance(value, str):
         raw, catalog = value, None
     elif (
@@ -2218,6 +2276,35 @@ def _renumbered(zoom: Zoom, new: Callable[[int], int]) -> Zoom:
     )
 
 
+def _scaled_object(
+    original: Optic, lens: Optic, by_height: bool
+) -> tuple[dict[str, float], str]:
+    """Say what scale_lens changed outside the lens for a near object.
+
+    Args:
+        original: The lens before the scale.
+        lens: The scaled lens.
+        by_height: Whether the fields are heights, which are then scaled too.
+
+    Returns:
+        The keys to add to ``changed``, and the warning.
+    """
+    before, after = (_scalar(o.surfaces.get_thickness(0)) for o in (original, lens))
+    changed = {"object_distance_mm_before": before, "object_distance_mm": after}
+    if not by_height:
+        return changed, (
+            "object_scaled: the object distance was scaled too: "
+            f"{before:.6g} -> {after:.6g} mm. Set the brief's own distance."
+        )
+    low, high = (_scalar(o.fields.max_field) for o in (original, lens))
+    changed.update(field_max_mm_before=low, field_max_mm=high)
+    return changed, (
+        "object_scaled: the object distance and the field heights were scaled too: "
+        f"{before:.6g} -> {after:.6g} mm, largest field {low:.6g} -> {high:.6g} mm. "
+        "Set the brief's own distance and fields."
+    )
+
+
 def _scaled_gap_refusal(surface: int) -> ValueError:
     """Return the refusal of a scale that would leave no zoom.
 
@@ -2606,6 +2693,39 @@ def _table_zoom(
     return lens, zoom, warns, texts
 
 
+def _one_name(
+    where: str, given: dict[Any, Any], key: str, other: str
+) -> dict[Any, Any]:
+    """Take the value given under a second name of a key.
+
+    Args:
+        where: What the dict is called in a refusal.
+        given: The caller's dict; it is not changed.
+        key: The key the tool knows.
+        other: Its second name.
+
+    Returns:
+        ``given`` itself without ``other``, else a copy with that value under
+        ``key``. A value of None under ``other`` is dropped.
+
+    Raises:
+        ValueError: ``[bad_input]`` when both names hold a value.
+    """
+    if other not in given:
+        return given
+    if given[other] is not None and given.get(key) is not None:
+        raise refuse(
+            Refusal.BAD_INPUT,
+            f"{where} gives both {key} and {other}.",
+            fix=f"give {key} only",
+        )
+    renamed = dict(given)
+    value = renamed.pop(other)
+    if value is not None:
+        renamed[key] = value
+    return renamed
+
+
 def _opt_variables(
     lens: Optic, variables: Any, zoom: Zoom | None = None
 ) -> list[dict[str, Any]]:
@@ -2615,7 +2735,7 @@ def _opt_variables(
         lens: The session's lens, whose surface count bounds ``surface``.
         variables: What the caller gave: 1 to 60 dicts with ``type``,
             ``surface`` and the optional ``coeff``, ``min``, ``max`` and, on a
-            zoom, ``position``.
+            zoom, ``position``. ``surface_number`` counts as ``surface``.
         zoom: The table of a zoom, or None for a plain lens.
 
     Returns:
@@ -2654,6 +2774,7 @@ def _opt_variables(
         where = f"variables[{i}]"
         if not isinstance(row, dict):
             raise refuse(Refusal.BAD_INPUT, f"{where} must be a dict, got {row!r}.")
+        row = _one_name(where, row, "surface", "surface_number")
         unknown = sorted(set(row) - {*_VARIABLE_KEYS, "position"}, key=str)
         if unknown:
             keys = (*_VARIABLE_KEYS, *(() if zoom is None else ("position",)))
@@ -2820,8 +2941,9 @@ def _opt_operands(
             ``[bad_input]`` for anything else, including a non-string ``name``,
             ``optic`` among the inputs in any form, ``target`` together with
             ``min``/``max``, neither of them, ``min`` above ``max``, inputs
-            the operand does not take, given as null or not, a ``position`` on a
-            plain lens, and on a zoom an ``f1`` or ``f2`` without one.
+            the operand needs and did not get, inputs it does not take, given
+            as null or not, a ``position`` on a plain lens, and on a zoom an
+            ``f1`` or ``f2`` without one.
     """
     if (
         not isinstance(operands, list | tuple)
@@ -2903,24 +3025,48 @@ def _opt_operands(
             )
         signature = inspect.signature(operand_registry.get(name))
         params = signature.parameters.values()
-        named_kinds = (
-            inspect.Parameter.POSITIONAL_ONLY,
+        keyword_kinds = (
             inspect.Parameter.POSITIONAL_OR_KEYWORD,
             inspect.Parameter.KEYWORD_ONLY,
         )
-        accepted = {
-            p.name for p in params if p.kind in named_kinds and p.name != "optic"
+        takes = {
+            p.name: p for p in params if p.kind in keyword_kinds and p.name != "optic"
         }
         variadic = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
-        # An optional key given as null counts as omitted, but only for a key
+        # A key given as null counts as omitted, but only for a key
         # the operand function takes; a key it does not take is refused even
-        # when its value is null, through the bind below.
+        # when its value is null.
         inputs = {
             key: value
             for key, value in row.items()
             if key not in (*_OPERAND_KEYS, "position")
-            and not (value is None and (variadic or key in accepted))
+            and not (value is None and (variadic or key in takes))
         }
+        # All at once: a bind names only the first input that is missing.
+        missing = [
+            key
+            for key, p in takes.items()
+            if p.default is p.empty and key not in inputs
+        ]
+        unknown = [] if variadic else [str(k) for k in inputs if k not in takes]
+        said = []
+        if missing:
+            said.append(
+                f"{where} must give {', '.join(missing)} for the operand {name!r}."
+            )
+        if unknown:
+            known = f"it takes {', '.join(takes)}" if takes else "it takes no inputs"
+            said.append(
+                f"{where}: {name!r} does not take {', '.join(unknown)}; {known}."
+            )
+        if said:
+            raise refuse(
+                Refusal.BAD_INPUT,
+                " ".join(said),
+                fix="give the inputs in the row itself, beside name"
+                if "input_data" in unknown and takes
+                else "check the operand's inputs against its name and call again",
+            )
         try:
             signature.bind(lens, **inputs)
         except TypeError as exc:
@@ -3561,6 +3707,7 @@ def _opt_floors_arg(floors: Any) -> Any:
         floors: ``"default"``, None (no floors), or a dict that REPLACES the
             defaults, whose keys are a subset of ``_FLOOR_KEYS`` and whose
             values are numbers greater than 0. A key given as null is omitted.
+            A key may also have the name ``evaluate`` has for it, with ``_mm``.
 
     Returns:
         The string ``"default"``, None, or the dict of active floors.
@@ -3586,6 +3733,8 @@ def _opt_floors_arg(floors: Any) -> Any:
             f"floors must be 'default', null, or a dict of {', '.join(_FLOOR_KEYS)}, "
             f"got {floors!r}.",
         )
+    for key, other in _FLOOR_OTHER_NAMES.items():
+        floors = _one_name("floors", floors, key, other)
     unknown = sorted(set(floors) - set(_FLOOR_KEYS), key=str)
     if unknown:
         raise refuse(
@@ -5031,6 +5180,7 @@ def _optimize_answer(
         "stop_reason": outcome.stop_reason,
         "budget_reached": outcome.budget_reached,
         "iterations": outcome.iterations,
+        "evaluations": outcome.evaluations,
         "run_time_s": _maybe_finite(outcome.run_time_s),
         "optimizer_message": outcome.optimizer_message,
         "floors": floors,
@@ -5590,6 +5740,7 @@ def _choose(
         last.iterations if target is None else sum(run[2].iterations for run in led)
     )
     times = [run[2].run_time_s for run in runs if run[2].run_time_s is not None]
+    counts = [run[2].evaluations for run in runs]
     stop_reason = "cancelled" if left_out == "stopped" else last.stop_reason
     if chosen is not None:
         verdict, before, after = "pass", start[0], chosen[2].quality_after
@@ -5623,6 +5774,7 @@ def _choose(
         quality_after=after,
         iterations=iterations,
         run_time_s=sum(times) if times else None,
+        evaluations=None if None in counts else sum(counts),
         stop_reason=stop_reason,
         warnings=notes,
         stopped_at_start=(
@@ -6466,7 +6618,8 @@ class DesignSession(LensSession):
             not the lens of the file. The surface numbers there are the file's,
             so find the surface with describe_lens, then set the glass with
             set_surface. A ``glass_range`` warning names a glass used at a
-            wavelength outside its data. For a zoom file also
+            wavelength outside its data. A ``vignetting_factors`` warning names the
+            fields whose factors change the pupil. For a zoom file also
             ``zoom_positions``, their number, and ``warnings`` holds those
             set_zoom gives too.
 
@@ -6562,6 +6715,7 @@ class DesignSession(LensSession):
                 *said,
                 *_loose_glass_warnings(lens),
                 *glass_range_warnings(lens),
+                *vignetting_warnings(lens),
                 *not_taken,
             ]
             return result
@@ -6660,6 +6814,7 @@ class DesignSession(LensSession):
             *warns,
             *_loose_glass_warnings(lens),
             *glass_range_warnings(lens),
+            *vignetting_warnings(lens),
         ]
         # stored last: a warning that fails leaves no lens behind
         handle = self._store(lens)["handle"]
@@ -6710,7 +6865,8 @@ class DesignSession(LensSession):
         first_order, evaluate, grade, verify_lens and render_layout take a
         position; ``warnings`` also says when the stop's size differs between the
         positions. For one image size at every position use field_type
-        "paraxial_image_height"; each position then has its own angles.
+        "paraxial_image_height"; each position then has its own angles. The
+        object distance is the same at every position.
         set_surface, set_asphere, set_system, insert_surface, remove_surface
         and scale_lens change every position, and optimize, tolerance_sensitivity,
         tolerance_monte_carlo and tolerance_inverse work on all of them
@@ -6808,7 +6964,8 @@ class DesignSession(LensSession):
         unchanged. A call that changes nothing is refused with [no_effect]. A
         lens whose stop sits on surface 1 is reported in ``warnings``, naming
         the design rule. Fields are y values only: x values the lens had are
-        dropped, and ``warnings`` says so.
+        dropped, and ``warnings`` says so. A telecentric object space ends with
+        another aperture than objectNA or fields by angle; ``warnings`` says so.
 
         To change only the ray aiming, give handle and ray_aiming alone;
         everything else then stays as it is.
@@ -6865,10 +7022,11 @@ class DesignSession(LensSession):
                 values = self._system_values(**system, **weights, ray_aiming=ray_aiming)
                 lens = copy.deepcopy(original)
                 self._apply_system(lens, values)
+                ended = _end_telecentric(lens)
                 readback = _readback(lens)
-                if readback == _readback(original):
+                if readback == _readback(original) and not ended:
                     raise refuse(Refusal.NO_EFFECT, no_effect)
-                warns = _x_field_warnings(original)
+                warns = [*ended, *_x_field_warnings(original)]
                 _update_paraxial(lens, warns)
             else:
                 extras = [name for name, value in weights.items() if value is not None]
@@ -7529,10 +7687,12 @@ class DesignSession(LensSession):
         refused ``[optic_refused]`` with the handle unchanged. On a zoom lens
         the gaps of every position are scaled by the same factor, ``efl`` is
         that of position 0, and a factor that leaves a moving gap not finite or
-        equal at every position is refused the same way. A lens with its object
-        at a finite distance and fields by height (paraxial image, object or
-        real image height) is refused ``[unsupported_system]``: the distance
-        would be scaled and the field heights not.
+        equal at every position is refused the same way. With the object at a
+        finite distance the object distance and field heights are scaled too, so
+        magnification and angles stay; set the brief's distance and fields after
+        it. At infinity image heights stay and the field angle changes. A factor
+        that would leave the distance or the heights not finite is refused
+        ``[optic_refused]``.
 
         Args:
             handle: A handle returned by load_lens or new_lens.
@@ -7543,8 +7703,11 @@ class DesignSession(LensSession):
             ``changed`` (the scale factor, the EFL, the F/# and the aperture
             before and after, re-read from the lens), ``readback`` (the
             surfaces, with the re-read ``efl_mm`` and ``fno``), the system
-            check and any ``warnings``. On a zoom lens also ``positions``, as
-            set_zoom answers them.
+            check and any ``warnings``. For a near object ``changed`` also has
+            ``object_distance_mm_before`` and ``object_distance_mm``, and with
+            fields by height ``field_max_mm_before`` and ``field_max_mm``, and an
+            ``object_scaled`` warning says so. On a zoom lens also ``positions``,
+            as set_zoom answers them.
         """
         with self._exclusive():
             original = self._get(handle)
@@ -7555,15 +7718,7 @@ class DesignSession(LensSession):
             by_height = (
                 definition is not None and type(definition).__name__ != "AngleField"
             )
-            if by_height and _has_finite_object(original):
-                raise refuse(
-                    Refusal.UNSUPPORTED_SYSTEM,
-                    "the object is at a finite distance and the fields are by "
-                    "height: scaling changes the distance but not the field "
-                    "heights, so the lens would see another field.",
-                    fix="scale it with the object at infinity or with fields by "
-                    "angle, then set the distance and the fields",
-                )
+            near = _has_finite_object(original)
             with _fail_as(
                 "scale_lens needs first order",
                 fix="set a stop, aperture, field and wavelength first "
@@ -7598,9 +7753,35 @@ class DesignSession(LensSession):
                 gap = _scalar(original.surfaces[surface].thickness)
                 if not math.isfinite(gap * scale):
                     raise _scaled_gap_refusal(surface)
+            lost = None
+            if near:
+                # read as scale_system reads it
+                distance = _scalar(original.surfaces.get_thickness(0))
+                if not math.isfinite(distance * scale):
+                    lost = "object distance"
+                elif by_height:
+                    heights = (
+                        (_scalar(field.x) * scale, _scalar(field.y) * scale)
+                        for field in original.fields
+                    )
+                    if not all(math.isfinite(x * x + y * y) for x, y in heights):
+                        lost = "field heights"
+            if lost is not None:
+                raise refuse(
+                    Refusal.OPTIC_REFUSED,
+                    f"the {lost} scaled by {scale} would not be finite; the handle "
+                    "is unchanged.",
+                    fix="pass a target efl closer to the lens's current focal length",
+                )
             lens = copy.deepcopy(original)
             with _fail_as("scale_lens could not scale the system"):
                 aperture_before = _aperture(original)
+                # scale_system scales the object distance; the heights go with it,
+                # so that the lens sees the same object at another size
+                if near and by_height:
+                    for field in lens.fields:
+                        field.x = _scalar(field.x) * scale
+                        field.y = _scalar(field.y) * scale
                 lens.updater.scale_system(scale)
                 if not all(
                     math.isfinite(_scalar(c))
@@ -7646,6 +7827,9 @@ class DesignSession(LensSession):
                         "length",
                     )
                 aperture_after = _aperture(lens)
+                moved, warning = (
+                    _scaled_object(original, lens, by_height) if near else ({}, None)
+                )
             changed = json_safe(
                 {
                     "scale_factor": scale,
@@ -7655,6 +7839,7 @@ class DesignSession(LensSession):
                     "fno": fno_after,
                     "aperture_before": aperture_before,
                     "aperture": aperture_after,
+                    **moved,
                 }
             )
             unchanged = abs(scale - 1.0) < 1e-9
@@ -7667,6 +7852,8 @@ class DesignSession(LensSession):
             )
             result["readback"]["efl_mm"] = json_safe(efl_after)
             result["readback"]["fno"] = json_safe(fno_after)
+            if warning is not None:
+                result["warnings"].append(warning)
             if rows is not None:
                 result["positions"] = rows
             return result
@@ -7756,6 +7943,7 @@ class DesignSession(LensSession):
             distance = _length("object_distance", object_distance, allow_infinite=True)
             _refuse_behind(distance)
             lens = copy.deepcopy(original)
+            ended: list[str] = []
             with _fail_as("build_lens could not apply the table"):
                 before = _lens_signature(original)
                 # Set the object distance first: a previous "-Infinity" folded the
@@ -7764,6 +7952,7 @@ class DesignSession(LensSession):
                 lens.updater.set_thickness(distance, 0)
                 if values is not None:
                     self._apply_system(lens, values)
+                    ended = _end_telecentric(lens)
                 while len(lens.surfaces) > 2:
                     lens.surfaces.remove(index=1)
                 for position, row in enumerate(rows, start=1):
@@ -7782,12 +7971,12 @@ class DesignSession(LensSession):
                 same_system = system_readback is None or system_readback == _readback(
                     original
                 )
-            unchanged = same_surfaces and same_system
+            unchanged = same_surfaces and same_system and not ended
             glass = glass_range_warnings(lens)
             result = self._finish_edit(handle, lens, changed, unchanged=unchanged)
             if system_readback is not None:
                 result["readback"]["system"] = system_readback
-            result["warnings"] += glass
+            result["warnings"] += [*ended, *glass]
             return result
 
     def verify_lens(self, handle: str, position: int | None = None) -> dict[str, Any]:
@@ -7796,7 +7985,9 @@ class DesignSession(LensSession):
         The fields are by angle, paraxial image height, object height or real
         image height; the object is at infinity or at a finite distance. The
         aperture is EPD, imageFNO, or objectNA for an object at a finite distance
-        in air; a lens set as telecentric in object space is refused.
+        in air; a lens set as telecentric in object space needs objectNA and
+        fields by height, and a ``telecentric`` warning says when its stop does
+        not make it so.
 
         The helpers trace the chief ray, the marginal ring and a hexapolar
         bundle at the fields 0, 0.7 and 1.0 of the lens's own full field, at
@@ -7829,7 +8020,8 @@ class DesignSession(LensSession):
             of ``pass``, ``fail`` or ``not_evaluated``, ``why``, and a
             ``code`` and a ``fix`` on a row that was not evaluated),
             ``warnings`` (a ``glass_range`` one, once for the whole lens, names
-            a glass used at a wavelength outside its data),
+            a glass used at a wavelength outside its data; a ``vignetting_factors``
+            warning names the fields whose factors change the pupil),
             ``vignetted_fraction`` (the share of pupil rays lost per traced
             field) and ``semi_diameters`` (the traced clear semi-diameter in mm
             per surface). With a position, also ``position`` (``index`` and
@@ -7837,9 +8029,9 @@ class DesignSession(LensSession):
             if any position fails, else ``refused`` if any is refused, else
             ``pass``), ``why``, ``positions`` (each with ``index``, ``name`` and
             the report above) and ``warnings`` (all of them, each with its
-            position's name; a ``glass_range`` one stands there once, without a
-            position's name, before ``zoom_sizes``, and not in the positions'
-            own lists). On a zoom, with and without a position, there is also
+            position's name; ``glass_range`` and ``vignetting_factors`` stand there
+            once, without a position's name, before ``zoom_sizes``, and not in the
+            positions' own lists). On a zoom, with and without a position, there is also
             ``largest_semi_diameters`` (per surface, over all positions;
             ``semi_diameters`` stays what the position's own beam needs), and one
             ``zoom_sizes`` entry at the end of ``warnings`` names a position that
@@ -7858,10 +8050,12 @@ class DesignSession(LensSession):
                 if where is None:
                     result = assess.verify_result(lens)
                     result["warnings"] += glass_range_warnings(lens)
+                    result["warnings"] += vignetting_warnings(lens)
                     return result
                 sizes, missing, narrow, beams = self._zoom_sizes(handle)
                 result = assess.verify_result(lens, sizes, beams=beams[where["index"]])
                 result["warnings"] += glass_range_warnings(lens)
+                result["warnings"] += vignetting_warnings(lens)
                 result["position"] = where
                 others = [name for name in narrow if name != where["name"]]
                 _add_zoom_sizes(result, sizes, missing, others)
@@ -7885,8 +8079,10 @@ class DesignSession(LensSession):
                     f"{r['name']}: {text}" for r in reports for text in r["warnings"]
                 ],
             }
-            # once for the whole lens: the positions share glasses and wavelengths
+            # once for the whole lens: the positions share glasses, wavelengths
+            # and fields
             result["warnings"] += glass_range_warnings(self._get(handle))
+            result["warnings"] += vignetting_warnings(self._get(handle))
             # each position's own warning is in the list already
             _add_zoom_sizes(result, sizes, missing, [])
             return result
@@ -7960,10 +8156,11 @@ class DesignSession(LensSession):
             (the breakdown is for ``rms_wfe_waves`` rows only, else both null);
             and ``warnings``, empty unless lateral color, or a blur too wide
             for the PSF window, makes an ``mtf_poly`` value unreliable, ray
-            aiming matters, ``fno`` is asked of a lens with a finite object, or
-            ``min_edge_glass_mm`` or ``min_edge_air_mm`` brings a ``real_aiming``
-            or ``zoom_sizes`` one, or with the glass edge an ``edge_rim`` one, as in
-            ``verify_lens``. With either metric a zoom
+            aiming matters, ``fno`` is asked of a lens with a finite object,
+            fields have vignetting factors (a ``vignetting_factors`` warning names
+            them), or ``min_edge_glass_mm`` or ``min_edge_air_mm`` brings a
+            ``real_aiming`` or ``zoom_sizes`` one, or with the glass edge an
+            ``edge_rim`` one, as in ``verify_lens``. With either metric a zoom
             has ``largest_semi_diameters`` too, and its edges are judged with
             them. The ``basis`` of an unreliable row says so too, and
             each has one warning. One ``ray_aiming`` warning says when rays
@@ -8001,6 +8198,7 @@ class DesignSession(LensSession):
                     sizes,
                     beams=beams[where["index"]],
                 )
+            result["warnings"] += vignetting_warnings(lens)
             if where is not None:
                 result["position"] = where
             if traced is not None:
@@ -8072,8 +8270,9 @@ class DesignSession(LensSession):
             iterative aiming gave no value; values and verdicts stay as they are. One
             ``paraxial_fno`` warning when the lens has a finite object, the system
             check passed, and a graded row measures ``fno`` or the file's
-            ``aperture_type`` is FNO; tell the user. On a zoom there is also
-            ``largest_semi_diameters``,
+            ``aperture_type`` is FNO; tell the user. A ``vignetting_factors``
+            warning names the fields whose factors change the pupil. On a zoom there
+            is also ``largest_semi_diameters``,
             and ``warnings`` ends with a ``zoom_sizes`` entry naming the positions
             that could not be traced or judged, and the other positions whose sizes
             are of the paraxial aiming only, when there are any.
@@ -8089,11 +8288,14 @@ class DesignSession(LensSession):
             assess.require_stop(lens)
             target, raw = self._resolve_criteria(criteria_path)
             if where is None:
-                return assess.grade_result(lens, raw, str(target))
+                result = assess.grade_result(lens, raw, str(target))
+                result["warnings"] += vignetting_warnings(lens)
+                return result
             sizes, missing, narrow, beams = self._zoom_sizes(handle)
             result = assess.grade_result(
                 lens, raw, str(target), sizes, beams=beams[where["index"]]
             )
+            result["warnings"] += vignetting_warnings(lens)
             result["position"] = where
             others = [name for name in narrow if name != where["name"]]
             _add_zoom_sizes(result, sizes, missing, others)
@@ -8241,7 +8443,8 @@ class DesignSession(LensSession):
         """Optimize the lens with Optiland's damped least squares, inside a budget.
 
         The fields are by angle, paraxial image height, object height or real
-        image height; the object is at infinity or at a finite distance.
+        image height; the object is at infinity or at a finite distance. A lens to
+        which verify_lens answers "refused" is refused before the run.
 
         The run is synchronous: it ends at the earliest of the merit's own
         convergence, ``maxiter`` residual evaluations and ``max_seconds`` of
@@ -8414,10 +8617,11 @@ class DesignSession(LensSession):
                 few seconds on a wide-angle lens, outside max_seconds). A floor
                 the lens under the handle breaks, at its own beam, is reported
                 as floor_violation.
-            maxiter: Optiland's budget of residual evaluations, 1 to 100000.
-                The Jacobian's columns count as evaluations, so a lens with many
-                variables spends a small maxiter on one Jacobian. In a run of
-                two stages it is the budget of both together.
+            maxiter: The budget of residual evaluations, 1 to 100000. A step
+                costs one evaluation per variable and one or more for the trial,
+                so 1000 is about 30 steps at 30 variables. A run can end a
+                little over it. In a run of two stages it is the budget of both
+                together.
             max_seconds: Wall-clock budget in seconds, 1 to 300. It is checked
                 after every accepted step, so one long evaluation can still
                 outlast it. In a run of two stages it is the optimizer's time of
@@ -8451,7 +8655,9 @@ class DesignSession(LensSession):
             ``cancelled`` or ``stopped``. "converged" with floors you gave need
             not be the end: call again while the run is kept and quality_after
             still falls), ``budget_reached``,
-            ``iterations``, ``run_time_s``,
+            ``iterations``, ``evaluations`` (what the call used of
+            ``maxiter``, over all its stages; after a STOP up to the last
+            accepted step; null when not known), ``run_time_s``,
             ``optimizer_message``, ``floors`` (the floors applied, or null),
             ``warnings`` (among them ``spot_rows``, see ``operands``,
             ``spot_pattern``,
@@ -8545,7 +8751,8 @@ class DesignSession(LensSession):
         Raises:
             ValueError: ``[unknown_handle]``; ``[unsupported_system]`` for a
                 lens with no stop, aperture, fields, wavelengths or primary
-                wavelength; ``[optic_refused]`` for an asphere_coeff on a
+                wavelength, and for one to which verify_lens answers "refused";
+                ``[optic_refused]`` for an asphere_coeff on a
                 surface that is not an even asphere and for a radius variable on
                 a surface that is flat or has |radius| of 1e6 mm or more;
                 ``[unknown_name]`` for a variable type, an operand name or a
@@ -8600,6 +8807,13 @@ class DesignSession(LensSession):
                     Refusal.OUT_OF_RANGE,
                     f"max_seconds must be from {_MAX_SECONDS_RANGE[0]} to "
                     f"{_MAX_SECONDS_RANGE[1]}, got {max_seconds}.",
+                )
+            outside = design_verify.scope_refusal(original)
+            if outside is not None:
+                raise refuse(
+                    Refusal.UNSUPPORTED_SYSTEM,
+                    f"{outside}. verify_lens cannot check this lens, so its result "
+                    "could not be kept.",
                 )
             if zoom is not None:
                 return self._optimize_zoom(
@@ -9748,8 +9962,9 @@ class DesignSession(LensSession):
 
         Raises:
             ValueError: ``[unknown_handle]``; ``[unsupported_system]`` for a
-                lens optimize cannot read as a system, for a telecentric object
-                space, for an aperture type
+                lens optimize cannot read as a system, for a lens set as
+                telecentric in object space with another aperture than objectNA or
+                fields by angle, for an aperture type
                 other than EPD, imageFNO, objectNA or paraxialImageFNO, and for
                 an objectNA lens without an object surface or with fewer than two
                 surfaces, with its object distance not above 0, its object at
@@ -9783,11 +9998,9 @@ class DesignSession(LensSession):
             }
             original = self._get(handle)
             _require_drawable_system(original)
-            if original.obj_space_telecentric:
-                raise refuse(
-                    Refusal.UNSUPPORTED_SYSTEM,
-                    "telecentric object space is not supported.",
-                )
+            telecentric = design_verify.telecentric_problems(original)
+            if telecentric:
+                raise refuse(Refusal.UNSUPPORTED_SYSTEM, f"{telecentric[0]}.")
             ap_type = original.aperture.ap_type
             if ap_type not in _RAMPABLE_APERTURE_TYPES:
                 raise refuse(
@@ -10606,10 +10819,12 @@ class DesignSession(LensSession):
         missed: then ``constraint_violated`` is in ``flags``. ``metrics`` are
         the generator's own (its rays, F-d-C, its pupil; ``rms_wfe_waves`` is
         of all colors): use them to compare candidates with each other, and
-        measure with evaluate. The order is the generator's. Some lenses come
-        with vignetting factors at some fields: spot and verdict are then of the
-        cut pupil, and a ``vignetting`` warning names field and factor. Set the
-        brief's wavelengths and fields with set_system before optimizing, then
+        measure with evaluate. The order is the generator's. A stop that stands
+        free in air is stored flat, as an iris is, before verify_lens judges the
+        lens; metrics and order are from before that. Some lenses come with
+        vignetting factors at some fields: spot and verdict are then of the cut
+        pupil, and a ``vignetting_factors`` warning names field and factor. Set
+        the brief's wavelengths and fields with set_system before optimizing, then
         verify again. A call usually takes 10 to 60 s, longer when little fits.
         It cannot be stopped: STOP does nothing; after Esc it runs on, other
         calls wait, and nothing is kept. The first use downloads about 35 MB of
@@ -10670,13 +10885,18 @@ class DesignSession(LensSession):
                 candidates = []
                 for point in points:
                     _refuse_cancelled(token)
+                    _flatten_iris(point.optic)
                     point.optic.ray_tracer.set_aiming("robust")
                     handle = self._store(point.optic)["handle"]
                     stored.append(handle)
                     try:
                         report = self.verify_lens(handle)
                     except ValueError as exc:
-                        report = {"verdict": "refused", "why": str(exc), "warnings": []}
+                        report = {
+                            "verdict": "refused",
+                            "why": str(exc),
+                            "warnings": vignetting_warnings(point.optic),
+                        }
                     candidates.append(_start_candidate(point, handle, report))
                 passed = next(
                     (c["handle"] for c in candidates if c["verdict"] == "pass"), None
@@ -10730,7 +10950,8 @@ class DesignSession(LensSession):
             A lens with pickups or solves is taken without them, its values
             unchanged: a ``links_fixed`` warning names them.
             A ``glass_range`` warning names a glass used at a wavelength outside
-            its data.
+            its data. A ``vignetting_factors`` warning names the fields whose
+            factors change the pupil.
 
         Raises:
             ValueError: ``[no_viewer]`` no window is open on this root, or the
@@ -10800,6 +11021,7 @@ class DesignSession(LensSession):
                     "set_zoom. Tell the user."
                 )
             result["warnings"] += glass_range_warnings(lens)
+            result["warnings"] += vignetting_warnings(lens)
             try:
                 _refuse_cancelled(token)  # cancelled while it was being stored
             except ValueError:
@@ -11951,9 +12173,8 @@ class DesignSession(LensSession):
         pressure. The source lens is not changed; measure the new handle with
         the usual tools. A glass whose catalogue data has no thermal index
         coefficients keeps its room-temperature index: those media are listed
-        in ``no_thermal_index_data`` with a warning. A lens with its object at a
-        finite distance is refused ``[unsupported_system]``: the model would
-        expand that distance with the mount.
+        in ``no_thermal_index_data`` with a warning. The distance to a near
+        object is held (at the edge of surface 1).
 
         Args:
             handle: A handle returned by load_lens or new_lens; a lens that is
@@ -11980,15 +12201,6 @@ class DesignSession(LensSession):
         with self._exclusive():
             source = self._get(handle)
             _require_drawable_system(source)
-            if _has_finite_object(source):
-                raise refuse(
-                    Refusal.UNSUPPORTED_SYSTEM,
-                    "the object is at a finite distance; the thermal model would "
-                    "expand that distance with the mount, and the object is not "
-                    "part of the lens.",
-                    fix="tell the user that a lens for a near object cannot be "
-                    "taken to another temperature yet",
-                )
             low, high = -100.0, 200.0
             temp = self._thermal_number("temperature", temperature, low, high)
             ref = self._thermal_number(
@@ -12128,8 +12340,10 @@ class DesignSession(LensSession):
         glass. Decenters and tilts are added once for x and once for y. Fringes
         and radius describe the same error: give one. The image surface and the
         last gap are not in the table; add a row for them (a detector tilt is
-        surface_tilt on the image surface). ``table_surfaces`` restricts the
-        table to these surfaces; an element counts by its first surface.
+        surface_tilt on the image surface). The object distance is not either: a
+        thickness row on surface 0, for a near object. ``table_surfaces``
+        restricts the table to these surfaces; an element counts by its first
+        surface.
 
         A row for a part the table also covers (same label) replaces the
         table's one; other rows are added. The list is every row, in the given
@@ -12341,6 +12555,8 @@ class DesignSession(LensSession):
         once for x and once for y. Fringes and radius describe the same error:
         give one. The image surface and the last gap are not in the table; add
         a row for them (a detector tilt is surface_tilt on the image surface).
+        The object distance is not either: a thickness row on surface 0, for a
+        near object.
         ``table_surfaces`` restricts the table to these surfaces; an element
         counts by its first surface. A row for a part the table also covers
         (same label) replaces the table's one. The list, rows first and then
@@ -13596,27 +13812,6 @@ def _generate_starts(request: dict[str, Any]) -> tuple[Any, list[str]]:
     return points, said
 
 
-def _vignetting_note(lens: Optic) -> list[str]:
-    """One warning naming every field's vignetting factor, or none."""
-    cut = [
-        f"at the field x = {float(field.x):g}, y = {float(field.y):g}, "
-        f"{key} = {float(factor):g}: {100 * (1 - float(factor)):g} % of the "
-        f"pupil's {size} is used"
-        for field in lens.fields.fields
-        for key, factor, size in (
-            ("vx", field.vx, "width"),
-            ("vy", field.vy, "height"),
-        )
-        if float(factor) != 0
-    ]
-    if not cut:
-        return []
-    return [
-        f"vignetting: {'; '.join(cut)}. The spot and the verdict are of that "
-        "pupil, and set_system clears the factors unless it is given them."
-    ]
-
-
 def _start_asked(specs: dict[str, Any]) -> dict[str, Any]:
     """Optiland's ``specs`` without ``device``, the full field beside ``hfov``."""
     asked: dict[str, Any] = {}
@@ -13628,6 +13823,23 @@ def _start_asked(specs: dict[str, Any]) -> dict[str, Any]:
     return asked
 
 
+def _flatten_iris(lens: Optic) -> None:
+    """Make a stop that stands free in air flat, as a real iris is."""
+    if not _has_stop(lens):
+        return
+    stop = lens.surfaces.stop_index
+    if not 0 < stop < len(lens.surfaces) - 1:
+        return
+    surface = lens.surfaces[stop]
+    # any wavelength: the air _is_air accepts has the same index at all of them
+    free = all(
+        design_verify._is_air(material, 0.55)
+        for material in (surface.material_pre, surface.material_post)
+    )
+    if free and math.isfinite(_scalar(surface.geometry.radius)):
+        lens.updater.set_radius(be.inf, stop)
+
+
 def _start_candidate(point: Any, handle: str, report: dict[str, Any]) -> dict[str, Any]:
     """The entry of one candidate of starting_points."""
     return {
@@ -13635,7 +13847,7 @@ def _start_candidate(point: Any, handle: str, report: dict[str, Any]) -> dict[st
         "handle": handle,
         "verdict": report["verdict"],
         "why": report["why"],
-        "warnings": report["warnings"] + _vignetting_note(point.optic),
+        "warnings": report["warnings"],
         "n_elements": int(point.n_elements),
         "glasses": list(point.glasses),
         "metrics": {k: _finite_or_none(v) for k, v in point.metrics.items()},

@@ -60,10 +60,10 @@ On a Mac, the app started from the Dock may not find `uv`. Then quit it and star
 `open -a Claude --env PATH="$PATH"` (not tested).
 
 First sentence to try: "Load the sample Cooke triplet and tell me its focal length and f-number." Then: "Open the
-window." After an installation or an update, the first drawing in the window takes about half a minute, more on a
-slower computer: Optiland prepares its ray tracing then and keeps it for later. Wait for the drawing before you or
-the assistant change the lens, or it starts over. Without the window, the first answer that needs real rays, such as
-a spot size, takes that long instead.
+window." At the first start after an installation or an update, the server prepares Optiland's ray tracing in the
+background, for about a minute, longer on a slower computer, and keeps it for later. The first drawing in the window,
+or the first answer that needs real rays, such as a spot size, can take half a minute or more if it comes before that
+is done. In that case wait for the drawing before you or the assistant change the lens, or it starts over.
 
 ## The window
 
@@ -136,10 +136,15 @@ pypi.org, and Python itself if you have none that fits: about 2 GB, together wit
 environment is the folder `.venv` in the plugin's own folder,
 `~/.claude/plugins/cache/optivibe-optiland/optivibe-optiland/<version>` (`~` is your home folder, on Windows
 `C:\Users\<name>`, on a Mac `/Users/<name>`); an update makes a new one. Nothing is installed into another
-Python. After you remove the plugin, Claude deletes that folder by itself, not at once but after about
+Python. After you remove the plugin, Claude deletes the plugin's folder by itself, not at once but after about
 two weeks; you can delete it earlier. `uv` keeps the downloaded packages in its own cache, which other
 programs share; `uv cache clean` empties it for all of them. A plugin added from a folder on disk is used in
 place, and its `.venv` is in that folder.
+
+At the first start after an installation or an update, the server also prepares Optiland's ray tracing and keeps the
+result in `.venv`, or in the folder that `NUMBA_CACHE_DIR` names if you set it. A small text file in Optiland's own
+folder in `.venv`, `optiland/__pycache__/optivibe-compiled.txt`, says whether that is done. It holds version numbers,
+the kind of processor and the value of `NUMBA_CACHE_DIR`, nothing of your lenses.
 
 ## Update
 

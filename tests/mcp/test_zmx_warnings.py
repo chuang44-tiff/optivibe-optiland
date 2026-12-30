@@ -354,10 +354,7 @@ def test_the_ray_aiming_is_read_before_the_file_is_written(session, monkeypatch)
 @pytest.mark.parametrize("name", samples.__all__)
 def test_every_sample_loads_without_a_warning(session, name):
     result = session.load_lens(sample=name)
-    if session._get(result["handle"]).obj_space_telecentric:
-        assert result["warnings"] == []
-    else:
-        assert result["warnings"] == [_AIMING_ON]
+    assert result["warnings"] == [_AIMING_ON]
 
 
 def test_the_descriptions_name_their_case():

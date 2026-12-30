@@ -223,7 +223,8 @@ def _system_from_lens(lens: Optic) -> SystemSpec:
             the scope the design helpers cover: no aperture, no fields, no
             wavelengths, an aperture that is not ``imageFNO``, ``EPD`` or
             ``objectNA``, an ``objectNA`` not below 1, with the object at infinity
-            or in another medium than air, a telecentric object space, a
+            or in another medium than air, a lens set as telecentric in object
+            space with another aperture than ``objectNA`` or fields by angle, a
             field that is not by angle, paraxial image height, object height or real
             image height, no object surface, fewer than two surfaces, an object
             distance not above 0, an object height with the object at infinity, a
@@ -346,10 +347,9 @@ def _system_from_lens(lens: Optic) -> SystemSpec:
             f"wavelengths {list(wavelengths)}.",
         )
 
-    if lens.obj_space_telecentric:
-        raise refuse(
-            Refusal.UNSUPPORTED_SYSTEM, "telecentric object space is not supported."
-        )
+    telecentric = design_verify.telecentric_problems(lens)
+    if telecentric:
+        raise refuse(Refusal.UNSUPPORTED_SYSTEM, f"{telecentric[0]}.")
     if ap_type == "objectNA":
         why = None
         if math.isinf(distance):

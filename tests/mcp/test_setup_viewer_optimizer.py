@@ -68,6 +68,7 @@ DRY_KEYS = [
 ]
 RUN_KEYS = [
     "budget_reached",
+    "evaluations",
     "floors",
     "gain_pct",
     "handle",

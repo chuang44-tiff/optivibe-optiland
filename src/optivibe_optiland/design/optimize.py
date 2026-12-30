@@ -805,7 +805,8 @@ def optimize_and_verify(
         tol: Passed to the optimizer when given; a small one, as ``1e-9``, lets it
             run longer.
         maxiter: Passed to the optimizer when given. For ``"dls"`` Optiland counts
-            residual evaluations, the Jacobian's columns included.
+            residual evaluations, the Jacobian's columns included, and a run
+            can end a little over it.
         max_seconds: Wall-clock budget of the ``"dls"`` run, checked after every
             accepted step. Only allowed with ``"dls"``; ``None`` runs to the
             optimizer's own stopping point.
@@ -851,7 +852,8 @@ def optimize_and_verify(
     Returns:
         The outcome. ``verdict`` is ``"pass"``, ``"fail"`` or ``"refused"`` (the
         optimized lens is a system verify_system does not take). Only ``"dls"``
-        fills ``stop_reason``, ``budget_reached``, ``iterations`` and ``run_time_s``.
+        fills ``stop_reason``, ``budget_reached``, ``iterations``, ``run_time_s``
+        and ``evaluations``.
     """
     if optimizer not in ("least_squares", "generic", "dls"):
         raise ValueError(

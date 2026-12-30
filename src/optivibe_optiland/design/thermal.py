@@ -148,6 +148,15 @@ def lens_at_temperature(
             "MaterialAtConditions)",
             fix="call lens_at_temperature on the room-temperature lens",
         )
+    obj = optic.object_surface
+    if (
+        obj is not None
+        and not obj.is_infinite
+        and not _is_solid(obj.material_post, float(optic.primary_wavelength))
+    ):
+        # Optiland takes the air in front of the lens for a gap of the mount and
+        # would expand the distance to the object, which is no part of the lens.
+        medium_cte = {0: 0.0, **(medium_cte or {})}
     kwargs: dict[str, Any] = {
         "pressure": pressure,
         "reference_temperature": reference_temperature,

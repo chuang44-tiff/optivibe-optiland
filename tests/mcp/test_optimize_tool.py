@@ -264,6 +264,7 @@ def test_the_result_is_json_strict_and_carries_every_key(session, rough, monkeyp
         "stop_reason",
         "budget_reached",
         "iterations",
+        "evaluations",
         "run_time_s",
         "optimizer_message",
         "floors",
@@ -776,8 +777,9 @@ _ARG_REFUSALS = [
     (
         {"variables": ONE_RADIUS, "operands": [dict(CT_1, colour=None)]},
         "bad_input",
-        "~cannot be evaluated as a 'center_thickness' operand",
-        None,
+        "operands[0]: 'center_thickness' does not take colour; it takes "
+        "surface_number.",
+        "check the operand's inputs against its name and call again",
     ),
     (
         {
@@ -791,8 +793,9 @@ _ARG_REFUSALS = [
             ],
         },
         "bad_input",
-        "~cannot be evaluated as a 'center_thickness' operand",
-        None,
+        "operands[0] must give surface_number for the operand "
+        "'center_thickness'.",
+        "check the operand's inputs against its name and call again",
     ),
     (
         {"variables": ONE_RADIUS, "operands": [dict(CT_1, optic=None)]},
@@ -862,8 +865,9 @@ _ARG_REFUSALS = [
             ],
         },
         "bad_input",
-        "~cannot be evaluated as a 'center_thickness' operand",
-        None,
+        "operands[0]: 'center_thickness' does not take colour; it takes "
+        "surface_number.",
+        "check the operand's inputs against its name and call again",
     ),
     (
         {"variables": ONE_RADIUS, "operands": [dict(CT_1, weight=0)]},

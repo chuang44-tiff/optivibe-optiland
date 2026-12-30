@@ -31,6 +31,8 @@ from optiland.design import (  # noqa: E402
     StartingPointError,
     StartingPoints,
 )
+from optiland.geometries import Plane  # noqa: E402
+from optiland.materials import IdealMaterial  # noqa: E402
 from optiland.optimization import CancelToken  # noqa: E402
 from optiland.samples.objectives import CookeTriplet  # noqa: E402
 
@@ -254,7 +256,166 @@ def test_a_lens_verify_lens_refuses_does_not_lose_the_others(session, fake):
     assert result["handle"] == two["handle"]
 
 
+# -- the iris -----------------------------------------------------------------
+
+
+def _iris(at=3, radius=8.0, **over):
+    """The triplet with a stop of its own, in the space before surface ``at``."""
+    lens = CookeTriplet()
+    gap = 1.0 if at == 1 else float(be.ravel(lens.surfaces[at - 1].thickness)[0]) / 2
+    if at > 1:
+        lens.updater.set_thickness(gap, at - 1)
+    lens.surfaces.add(index=at, radius=radius, thickness=gap, is_stop=True, **over)
+    return lens
+
+
+def _radius(lens, index):
+    return float(be.to_numpy(lens.surfaces[index].geometry.radius))
+
+
+def _radii(lens):
+    return [_radius(lens, k) for k in range(len(lens.surfaces))]
+
+
+def _gaps_and_glasses(lens):
+    return [
+        (float(be.ravel(s.thickness)[0]), s.material_post.to_dict())
+        for s in lens.surfaces
+    ]
+
+
+def _stored(session, fake, lens):
+    """The lens the handle of the one candidate holds."""
+    fake([_point(lens)])
+    return session._get(_ask(session)["candidates"][0]["handle"])
+
+
+def test_a_stop_free_in_air_is_stored_flat(session, fake, monkeypatch):
+    """Mutations: no flat iris, one after verify_lens, or every surface in air."""
+    lens = _iris()
+    # a curved surface with air on both sides that is not the stop
+    gap = float(be.ravel(lens.surfaces[7].thickness)[0]) / 2
+    lens.updater.set_thickness(gap, 7)
+    lens.surfaces.add(index=8, radius=-30.0, thickness=gap)
+    radii, rest = _radii(lens), _gaps_and_glasses(lens)
+    seen = []
+    verify = session.verify_lens
+
+    def looked(handle, position=None):
+        seen.append(_radius(session._get(handle), 3))
+        return verify(handle, position)
+
+    monkeypatch.setattr(session, "verify_lens", looked)
+    stored = _stored(session, fake, lens)
+    assert radii[3] == 8.0
+    assert seen == [math.inf]
+    assert _radii(stored) == [*radii[:3], math.inf, *radii[4:]]
+    assert _gaps_and_glasses(stored) == rest
+    assert stored.surfaces.stop_index == 3
+    assert stored.ray_tracer.ray_aiming_config["mode"] == "robust"
+
+
+def test_every_candidate_gets_its_flat_iris(session, fake):
+    """Mutations: the first or the returned lens only, or one lens losing all."""
+    failing = _iris()
+    failing.updater.set_thickness(-0.5, 2)
+    bare = _iris()
+    bare.wavelengths.wavelengths.clear()
+    fake([_point(failing), _point(_iris()), _point(bare)])
+    result = _ask(session)
+    one, two, three = result["candidates"]
+    for candidate in result["candidates"]:
+        assert _radius(session._get(candidate["handle"]), 3) == math.inf
+    assert (one["verdict"], two["verdict"]) == ("fail", "pass")
+    assert three["verdict"] != "pass"
+    assert result["handle"] == two["handle"]
+
+
+def _on_glass(stop):
+    lens = CookeTriplet()
+    lens.surfaces.stop_index = stop
+    return lens
+
+
+def _flag_on(index):
+    """The flag on the curved object or image surface."""
+    lens = CookeTriplet()
+    lens.updater.set_radius(-200.0, index % len(lens.surfaces))
+    for k, surface in enumerate(lens.surfaces):
+        surface.is_stop = k == index % len(lens.surfaces)
+    return lens
+
+
+def _minus_flat():
+    lens = _iris()
+    lens.surfaces[3].geometry.radius = -be.inf
+    return lens
+
+
+@pytest.mark.parametrize(
+    "made",
+    [
+        lambda: _on_glass(3),
+        lambda: _on_glass(4),
+        lambda: _iris(material=IdealMaterial(n=1.005)),
+        lambda: _iris(material=IdealMaterial(n=1.0005)),
+        lambda: _iris(material=IdealMaterial(n=1.0, k=1e-3)),
+        _no_stop,
+        lambda: _flag_on(0),
+        lambda: _flag_on(-1),
+        _minus_flat,
+    ],
+    ids=[
+        "front of a glass",
+        "back of a glass",
+        "next to n=1.005",
+        "next to n=1.0005",
+        "next to an absorbing medium",
+        "no stop",
+        "object surface",
+        "image surface",
+        "radius -inf",
+    ],
+)
+def test_any_other_lens_is_left_alone(session, fake, made):
+    """Mutations: one side, a loose n check, k not looked at, or a bound gone."""
+    lens = made()
+    radii = _radii(lens)
+    assert _radii(_stored(session, fake, lens)) == radii
+
+
+def test_a_plane_stop_stays_the_plane_it_is(session, fake):
+    """Mutation: set the radius of a stop that is flat already."""
+    lens = _iris(radius=be.inf)
+    geometry = lens.surfaces[3].geometry
+    assert type(geometry) is Plane
+    assert _stored(session, fake, lens).surfaces[3].geometry is geometry
+
+
+@pytest.mark.parametrize("at", [1, 7], ids=["surface 1", "last before the image"])
+@pytest.mark.parametrize("radius", [8.0, -8.0])
+def test_a_free_stop_at_either_end_is_stored_flat(session, fake, at, radius):
+    """Mutations: a bound one too narrow, or a positive radius only."""
+    lens = _iris(at=at, radius=radius)
+    assert lens.surfaces.stop_index == at and _radius(lens, at) == radius
+    assert _radius(_stored(session, fake, lens), at) == math.inf
+
+
+def test_the_flat_iris_is_in_the_saved_file(session, fake):
+    """Guards that save_lens and load_lens keep the flat stop."""
+    fake([_point(_iris())])
+    handle = _ask(session)["candidates"][0]["handle"]
+    session.save_lens(handle, "iris.json")
+    again = session.load_lens(path="iris.json")["handle"]
+    assert _radius(session._get(again), 3) == math.inf
+    assert session._get(again).surfaces.stop_index == 3
+
+
 # -- vignetting and numbers ---------------------------------------------------
+
+
+def _factor_lines(candidate):
+    return [w for w in candidate["warnings"] if w.startswith("vignetting_factors:")]
 
 
 def test_the_vignetting_line_names_field_and_factor(session, fake):
@@ -263,25 +424,16 @@ def test_the_vignetting_line_names_field_and_factor(session, fake):
     by_x.fields.fields[2].vx = 0.5
     by_y.fields.fields[1].vy = 0.25
     fake([_point(by_x), _point(by_y), _point()])
-    lines = [
-        [w for w in c["warnings"] if w.startswith("vignetting:")]
-        for c in _ask(session)["candidates"]
-    ]
+    lines = [_factor_lines(c) for c in _ask(session)["candidates"]]
     assert [len(found) for found in lines] == [1, 1, 0]
-    assert "y = 20" in lines[0][0]
-    assert "vx = 0.5: 50 % of the pupil's width is used" in lines[0][0]
-    assert "vy =" not in lines[0][0]
-    assert "y = 14" in lines[1][0]
-    assert "vy = 0.25: 75 % of the pupil's height is used" in lines[1][0]
-    for line in (lines[0][0], lines[1][0]):
-        assert "spot and the verdict are of that pupil" in line
-        assert "set_system clears the factors unless it is given them" in line
+    assert "at y = 20 (vx 0.5, vy 0)." in lines[0][0]
+    assert "at y = 14 (vx 0, vy 0.25)." in lines[1][0]
 
 
-def test_the_warnings_of_verify_lens_stand_before_the_vignetting_line(
+def test_the_warnings_of_a_candidate_are_those_of_verify_lens(
     session, fake, monkeypatch
 ):
-    """Mutation: drop ``report["warnings"]``."""
+    """Mutations: drop ``report["warnings"]``, or add a word of its own."""
     lens = CookeTriplet()
     lens.fields.fields[2].vy = 0.25
     fake([_point(lens)])
@@ -289,12 +441,13 @@ def test_the_warnings_of_verify_lens_stand_before_the_vignetting_line(
 
     def warned(handle, position=None):
         report = verify(handle, position)
-        return {**report, "warnings": ["a warning of verify_lens"]}
+        return {**report, "warnings": ["a first warning", *report["warnings"]]}
 
     monkeypatch.setattr(session, "verify_lens", warned)
-    first, second = _ask(session)["candidates"][0]["warnings"]
-    assert first == "a warning of verify_lens"
-    assert second.startswith("vignetting:")
+    candidate = _ask(session)["candidates"][0]
+    said = verify(candidate["handle"])["warnings"]
+    assert candidate["warnings"] == ["a first warning", *said]
+    assert len(_factor_lines(candidate)) == 1
 
 
 def test_every_factor_of_a_lens_is_in_one_vignetting_line(session, fake):
@@ -303,11 +456,8 @@ def test_every_factor_of_a_lens_is_in_one_vignetting_line(session, fake):
     for field in lens.fields.fields[1:]:
         field.vx, field.vy = 0.5, 0.25
     fake([_point(lens)])
-    warned = _ask(session)["candidates"][0]["warnings"]
-    (line,) = [w for w in warned if w.startswith("vignetting:")]
-    for place in ("y = 14", "y = 20"):
-        for factor in ("vx = 0.5", "vy = 0.25"):
-            assert f"{place}, {factor}" in line
+    (line,) = _factor_lines(_ask(session)["candidates"][0])
+    assert "at y = 14 (vx 0.5, vy 0.25), y = 20 (vx 0.5, vy 0.25)." in line
 
 
 def test_metrics_that_are_not_finite_are_null(session, fake):

@@ -46,7 +46,7 @@ values re-read from the lens; a refused call leaves the lens unchanged.
 | Check | `verify_lens` | The system check (pass, fail or refused); must pass before optimizing. |
 | Check | `evaluate` | One row per metric and field, each with its value, unit and basis. |
 | Check | `grade` | The brief's rows against a `.json` criteria file under the root. |
-| Check | `lens_at_temperature` | A new handle for the lens at another temperature (Optiland's thermal model); measure it with the usual tools. Not for a near object yet. |
+| Check | `lens_at_temperature` | A new handle for the lens at another temperature (Optiland's thermal model); measure it with the usual tools. |
 | Check | `render_layout` | The labelled 2D picture, for form; never for numbers. |
 | Check | `tolerance_sensitivity` | Sweep up to 200 tolerances (rows, a table by type, or both) to their two limits and read the change of up to 6 RMS operands, with an RSS estimate; the lens is not changed. An `rms_wavefront` or `rms_spot_size` operand takes `"wavelength": "all"` for a polychromatic limit. |
 | Check | `tolerance_monte_carlo` | Draw all tolerances (rows, a table by type, or both) at once from a seed (2 or 3 sigma) and read operand spread, percentiles and the yield against thresholds; the lens is not changed. Operands as in `tolerance_sensitivity`, `"wavelength": "all"` on either operand included. |
@@ -150,6 +150,8 @@ Tools used: `analyze`, `build_lens`, `check_lens`, `copy_lens`, `describe_lens`,
 A field by paraxial image height has `"field_type": "paraxial_image_height", "field_max_mm": 8.0` in `system`, and no `field_max_deg`. The types `object_height` and `real_image_height` take `field_max_mm` too.
 
 For a near object `system` also has both `"object_distance_mm": 500.0` (from the object to the first surface, along the axis) and `"object_distance_rel_tol": 0.01`; without them the object is at infinity, and `object_height` needs them. A near object: put the brief's distance in, and set it on the lens (`set_surface` on surface 0, or `object_distance` of `build_lens`) before optimizing.
+
+Telecentric on the object side: aperture `objectNA`, fields by object height, the stop where the front group focuses parallel light. The chief ray of the full field then meets surface 1 at the object height. Hold it there in `optimize` with the operand `{"name": "real_y_intercept", "surface_number": 1, "Hx": 0, "Hy": 1, "Px": 0, "Py": 0, "wavelength": 0.5876, "target": 10.0, "weight": 1}` (`target` is the largest object height in mm, positive; `wavelength` the primary one in um) and the gaps around the stop as variables. Its miss in `merit_now`, divided by the object distance, is about the angle: 0.0017 is 0.1 degree (more than it shows with a strongly concave first surface close to the object, which the ray meets early). When it misses by more, as with a first surface close to the object, take weight 3, then also `"weight": 0.3` in `default_merit`.
 
 3. **Choose a starting form that can reach the brief** (table below): `list_samples`,
    then `load_lens(sample=...)`, or `new_lens` then `build_lens(handle, surfaces,
@@ -347,6 +349,10 @@ every step of the ramp. That is the form saying no. Change the form; do not add 
   the report.
 - Pass/fail floors come from the brief or from what you measured. Never loosen one after
   a fail.
+- Vignetting factors (`vignetting` in `set_system`, or brought by a file) change the
+  traced beam: a positive one narrows it, and sizes and image quality then look better
+  than at the full aperture. Use them only when the brief allows vignetting, and say so
+  in the report.
 - Decide the keep-or-revert rule before you read the numbers.
 - Runs are noisy: small changes of weights, margins and pass counts can end in
   different local minima, with a lateral colour several times larger in one than in

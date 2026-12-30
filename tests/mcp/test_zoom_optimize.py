@@ -74,6 +74,7 @@ ANSWER_KEYS = {
     "stop_reason",
     "budget_reached",
     "iterations",
+    "evaluations",
     "run_time_s",
     "optimizer_message",
     "floors",
@@ -786,7 +787,7 @@ REFUSALS = {
     "a row is checked as today": (
         {"operands": [{"name": "total_track", "target": 0.0, "bogus": 1}]},
         "bad_input",
-        "cannot be evaluated",
+        "'total_track' does not take bogus; it takes no inputs.",
     ),
     "70 operands": (
         {"operands": [{"name": "total_track", "target": 0.0}] * 70},

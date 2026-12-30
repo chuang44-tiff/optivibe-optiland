@@ -17,7 +17,6 @@ from optiland.materials import IdealMaterial
 from optiland.optic import Optic
 from optiland.optimization import OptimizationProblem
 from optiland.paraxial import Paraxial
-from optiland.samples.lithography import UVProjectionLens
 from optiland.samples.objectives import CookeTriplet
 
 pytestmark = pytest.mark.usefixtures("numpy_entry")
@@ -182,25 +181,30 @@ def test_real_air_in_object_space_is_taken():
     assert verify_system(lens).verdict == "pass"
 
 
-_TELECENTRIC = "telecentric object space is not supported"
+_TELECENTRIC = "a lens set as telecentric in object space needs an objectNA aperture"
+
+
+def _flagged_epd():
+    """A lens with the telecentric setting and an aperture Optiland has no trace for."""
+    lens = _relay()
+    lens.obj_space_telecentric = True
+    return lens
 
 
 def test_verify_refuses_a_telecentric_object_space():
     """Mutation: the flag not asked by the scope."""
-    lens = UVProjectionLens()
-    assert lens.obj_space_telecentric
-    assert _TELECENTRIC in _scope(verify_system(lens))
+    assert _TELECENTRIC in _scope(verify_system(_flagged_epd()))
 
 
 def test_evaluate_refuses_a_telecentric_object_space():
     """Mutation: the flag not asked by the system read."""
     with pytest.raises(ValueError, match=rf"^\[unsupported_system\] {_TELECENTRIC}"):
-        assess.evaluate_result(UVProjectionLens(), ["efl_mm"])
+        assess.evaluate_result(_flagged_epd(), ["efl_mm"])
 
 
 def test_a_ramp_refuses_a_telecentric_object_space(tmp_path):
     """Mutation: the flag not asked by the ramp."""
-    text = _refused(tmp_path, UVProjectionLens(), 0.14, "unsupported_system")
+    text = _refused(tmp_path, _flagged_epd(), 4.0, "unsupported_system")
     assert _TELECENTRIC in text
 
 
@@ -596,24 +600,28 @@ def test_the_ramp_names_objectNA_in_its_refusal(tmp_path):
 # --- floors in two stages ----------------------------------------------------------
 
 
-def _telecentric():
-    lens = _out_of_focus()
-    lens.obj_space_telecentric = True
-    return lens
+def _made_float_by_stop(lens):
+    lens.set_aperture("float_by_stop_size", 2.0)  # traces, but is out of the scope
 
 
 @pytest.mark.parametrize(
-    "make",
-    [lambda: _in_water(_out_of_focus()), _telecentric],
-    ids=["water", "telecentric"],
+    "leave_scope", [_in_water, _made_float_by_stop], ids=["water", "stop size"]
 )
-def test_no_firm_stage_for_a_lens_that_cannot_be_checked(tmp_path, monkeypatch, make):
-    """Mutation: the firm stage run after a refused light one."""
-    session, handle = _session(tmp_path, make())
+def test_no_firm_stage_for_a_lens_that_cannot_be_checked(
+    tmp_path, monkeypatch, leave_scope
+):
+    """Mutation: the firm stage run after a refused light one.
+
+    ``optimize`` refuses a start outside the scope, so the lens leaves it as
+    the run begins.
+    """
+    session, handle = _session(tmp_path, _out_of_focus())
     before = session._get(handle)
     real, ran = ses.optimize_and_verify, []
 
     def run(*args, **kwargs):
+        if not ran:
+            leave_scope(args[1])
         ran.append(real(*args, **kwargs))
         if len(ran) == 1:
             return ran[0]
