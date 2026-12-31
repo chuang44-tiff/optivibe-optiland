@@ -1,0 +1,34 @@
+name: Idea or proposal
+description: A new tool, a changed tool, or something your agent could not do. Please ask here before a big pull request.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What could you or your agent not do?
+      description: "The design task, and where it stopped. A real case says more than a general wish."
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What do you propose?
+      description: "For a tool: its name, what goes in, what comes out, and when it refuses."
+    validations:
+      required: false
+  - type: textarea
+    id: check
+    attributes:
+      label: How would we see that it works?
+      description: "A public lens and the result you expect."
+    validations:
+      required: false
+  - type: dropdown
+    id: who
+    attributes:
+      label: Would you build it?
+      options:
+        - "Yes, after we agree here"
+        - "No, it is an idea"
+    validations:
+      required: true
