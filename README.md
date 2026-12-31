@@ -19,6 +19,10 @@ OptiVibe began with Zemax OpticStudio, and that version goes on:
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 ![Unofficial](https://img.shields.io/badge/Optiland-UNOFFICIAL-orange)
 
+**macOS badge red?** Usually that is GitHub running out of Macs, not a broken build: it cancels jobs that wait too long
+for a machine. We run the tests on our own Mac (M4 Max) before every release. Yes, that is a bit of "trust me, bro", so
+here is the command to check it yourself: `uv run python ci/mac_ci.py` (needs Docker).
+
 <p align="center">
   <img src="images/optivibe-optiland.gif" width="480" alt="A 43-second film: one command installs the plugin; a written brief goes in; the agent's tool calls run by under Optiland's own window, where the lens takes shape; every target of the brief is met">
 </p>
@@ -94,8 +98,9 @@ are missing, what it puts on your computer, and how to remove it.
   ([#1312](https://github.com/optiland/optiland/issues/1312)); pieces may be offered upstream
   ([#1307](https://github.com/optiland/optiland/issues/1307)), and Optiland's maintainers decide.
 - Written with AI assistants; a second AI agent reviews each change, and the tests run before each merge. The
-  whole test suite runs on Linux, Windows and macOS for every change. On macOS six tests fail for
-  [known reasons](ci/mac-known-failures.txt); its badge is green when nothing else does.
+  whole test suite runs on Linux and Windows for every change, and on the maintainer's Mac before every release.
+  GitHub's own Mac run is a bonus when it gets a machine. On macOS six tests fail for
+  [known reasons](ci/mac-known-failures.txt).
 - What changed in each version: [CHANGELOG.md](CHANGELOG.md).
 - Early development. Licence: [MIT](LICENSE).
 
