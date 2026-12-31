@@ -19,6 +19,9 @@ OptiVibe began with Zemax OpticStudio, and that version goes on:
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 ![Unofficial](https://img.shields.io/badge/Optiland-UNOFFICIAL-orange)
 
+**macOS badge red?** GitHub is short of Macs and often cancels our Mac jobs before they start. The whole test suite runs
+on the maintainer's own Mac (M4 Max) before every release. Trust me, bro.
+
 <p align="center">
   <img src="images/optivibe-optiland.gif" width="480" alt="A 43-second film: one command installs the plugin; a written brief goes in; the agent's tool calls run by under Optiland's own window, where the lens takes shape; every target of the brief is met">
 </p>
@@ -94,8 +97,9 @@ are missing, what it puts on your computer, and how to remove it.
   ([#1312](https://github.com/optiland/optiland/issues/1312)); pieces may be offered upstream
   ([#1307](https://github.com/optiland/optiland/issues/1307)), and Optiland's maintainers decide.
 - Written with AI assistants; a second AI agent reviews each change, and the tests run before each merge. The
-  whole test suite runs on Linux, Windows and macOS for every change. On macOS six tests fail for
-  [known reasons](ci/mac-known-failures.txt); its badge is green when nothing else does.
+  whole test suite runs on Linux, Windows and macOS before every release, the macOS part on the maintainer's own Mac. On
+  macOS six tests fail for [known reasons](ci/mac-known-failures.txt). A red macOS badge can also just mean that GitHub
+  had no Mac free.
 - What changed in each version: [CHANGELOG.md](CHANGELOG.md).
 - Early development. Licence: [MIT](LICENSE).
 
