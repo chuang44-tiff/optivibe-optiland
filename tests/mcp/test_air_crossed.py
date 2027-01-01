@@ -92,7 +92,8 @@ def _outcomes(monkeypatch):
 
 
 def _fail_report(monkeypatch, names, at_call=1):
-    """``verify_system`` of the run fails the checks ``names``, at one call.
+    """``verify_system`` of the run fails the checks ``names``, at one call, or
+    at every call when ``at_call`` is None.
 
     A passing check stands in front of them.
     """
@@ -102,7 +103,7 @@ def _fail_report(monkeypatch, names, at_call=1):
     def fails(*args, **kwargs):
         report = real(*args, **kwargs)
         calls.append(1)
-        if len(calls) != at_call:
+        if at_call is not None and len(calls) != at_call:
             return report
         passed = Check("scope", "pass", "stub")
         checks = (passed, *(Check(name, "fail", "stub") for name in names))
@@ -115,6 +116,7 @@ def _crossed(result):
     return [w for w in result["warnings"] if w.startswith("air_crossed")]
 
 
+@pytest.mark.usefixtures("first_pass_alone")
 def test_a_crossed_air_gap_of_a_real_run_is_explained(session, monkeypatch):
     """Mutations: the helper not called; the field not filled; the text last; every
     check of the report named, not only the failing ones.
@@ -148,7 +150,8 @@ def test_a_crossed_air_gap_of_a_real_run_is_explained(session, monkeypatch):
 )
 def test_the_text_follows_the_floors(session, monkeypatch, floors, text):
     """Mutations: only a dict asked for min_edge_air; the two texts swapped."""
-    _fail_report(monkeypatch, (AIR,))
+    # every call: a second pass must not verify where the first did not
+    _fail_report(monkeypatch, (AIR,), at_call=None)
     assert _crossed(_crossing(session, floors)) == [text]
 
 

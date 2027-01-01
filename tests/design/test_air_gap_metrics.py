@@ -245,6 +245,33 @@ def test_a_cemented_doublet_has_glass_but_no_air():
         assert "no air space between two elements" in rows[metric]["why"]
 
 
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [(50.0, 5.0, "N-BK7"), (-50.0, 3.0, "air"), (INF, 40.0, "air")],
+        [
+            (200.0, 8.0, "N-F2"),
+            (40.0, 2.5, "N-BK7"),
+            (-80.0, 3.0, "air"),
+            (INF, 40.0, "air"),
+        ],
+    ],
+    ids=["singlet", "doublet"],
+)
+def test_the_edge_air_without_an_air_space_traces_nothing(rows, monkeypatch):
+    """Mutations: the condition left out; asked for the glass metric too."""
+    lens = _lens(rows, epd=5.0, stop=len(rows))
+    assert assess.needs_trace(lens, [EDGE_AIR]) is False
+    assert assess.needs_trace(lens, [EDGE_GLASS]) is True
+    assert assess.needs_trace(lens, [EDGE_AIR, EDGE_GLASS]) is True
+    assert assess.needs_trace(_unlike_beams(), [EDGE_AIR]) is True
+    _no_trace(monkeypatch)
+    by_name, warnings = _rows(lens, [EDGE_AIR])
+    assert by_name[EDGE_AIR]["value"] is None
+    assert by_name[EDGE_AIR]["why"] == "the lens has no air space between two elements"
+    assert warnings == []
+
+
 def _facing(thickness):
     """A back face that bends forward into a flat front one."""
     return _lens(

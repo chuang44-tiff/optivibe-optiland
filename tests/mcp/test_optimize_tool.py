@@ -273,6 +273,7 @@ def test_the_result_is_json_strict_and_carries_every_key(session, rough, monkeyp
         "readback",
         "trail",
         "merit_now",
+        "second_pass",
     }
     assert result["handle"] == rough
     assert result["readback"]["num_surfaces"] == len(session._get(rough).surfaces)
@@ -287,15 +288,17 @@ def test_the_tool_hands_the_budget_to_minimize_as_a_wall_clock(
 
     def spy(problem, method, **call_kwargs):
         seen["method"] = method
-        seen["stop"] = call_kwargs.get("stop")
+        seen.setdefault("stops", []).append(call_kwargs.get("stop"))
         return real(problem, method, **call_kwargs)
 
     monkeypatch.setattr(opt, "minimize", spy)
     result = session.optimize(rough, ONE_RADIUS, [RMS], floors=None, max_seconds=30)
     _dumps(result)
     assert seen["method"] == "dls"
-    assert isinstance(seen["stop"], _WallClock)
-    assert seen["stop"].max_seconds == 30.0
+    assert all(isinstance(stop, _WallClock) for stop in seen["stops"])
+    # the first run's: a second pass has what the first left
+    assert seen["stops"][0].max_seconds == 30.0
+    assert all(stop.max_seconds < 30.0 for stop in seen["stops"][1:])
 
 
 # --- anything not kept leaves the handle alone -------------------------------

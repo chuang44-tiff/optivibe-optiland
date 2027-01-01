@@ -20,6 +20,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
+from optivibe_optiland.design.verify import Rim
+
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
@@ -29,10 +31,12 @@ __all__ = [
     "SCALAR_METRICS",
     "Criteria",
     "Criterion",
+    "RimRangeError",
     "Source",
     "SystemSpec",
     "load_criteria",
     "parse_criteria",
+    "parse_rim",
 ]
 
 FIELD_GRID: tuple[float, ...] = (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)
@@ -113,6 +117,7 @@ class SystemSpec:
         object_distance_mm: Distance along the axis from the object to the first
             surface, in mm; None for an object at infinity.
         object_distance_rel_tol: Relative tolerance on that distance.
+        rim: The mounting rim the edges are judged with; None for none.
 
     Raises:
         ValueError: When the full field in the unit of ``field_type`` is not
@@ -139,6 +144,7 @@ class SystemSpec:
     field_max_mm: float | None = None
     object_distance_mm: float | None = None
     object_distance_rel_tol: float = 0.0
+    rim: Rim | None = None
 
     def __post_init__(self) -> None:
         """Refuse a spec without its full field, or with an unusable distance."""
@@ -310,6 +316,61 @@ def _enum(value: object, allowed: tuple[str, ...], where: str) -> Any:
     return value
 
 
+class RimRangeError(ValueError):
+    """The numbers of a mounting rim are outside their bounds."""
+
+
+def parse_rim(raw: object, where: str = "system.rim") -> Rim | None:
+    """Read a mounting rim as a criteria file, a tool and a lens file give it.
+
+    Args:
+        raw: ``{"margin_mm": ..., "ratio": ...}``, one or both, or None; a null
+            value counts as left out.
+        where: What the refusals call it.
+
+    Returns:
+        The rim, or None for None.
+
+    Raises:
+        RimRangeError: For a number outside its bound, not finite or too large
+            to be one, and for a margin of 0 with a ratio of 1.
+        ValueError: For another form, an unknown key or no number at all.
+    """
+    if raw is None:
+        return None
+    given = _obj(raw, where)
+    _check_keys(given, {"margin_mm", "ratio"}, where)
+    values = {}
+    for key, value in given.items():
+        if value is None:  # a null counts as left out
+            continue
+        try:
+            values[key] = _num(value, f"{where}.{key}")
+        except OverflowError:
+            raise RimRangeError(f"{where}.{key} is too large to be a number") from None
+        except ValueError:
+            if isinstance(value, float) and not math.isfinite(value):
+                raise RimRangeError(
+                    f"{where}.{key} must be finite, got {value!r}"
+                ) from None
+            raise
+    if not values:
+        raise ValueError(f"{where}: give margin_mm, ratio or both")
+    rim = Rim(**values)
+    if rim.margin_mm < 0:
+        raise RimRangeError(f"{where}.margin_mm must be at least 0")
+    if rim.ratio <= 0:
+        raise RimRangeError(f"{where}.ratio must be above 0 and at most 1")
+    if rim.ratio > 1:
+        raise RimRangeError(
+            f"{where}.ratio must be at most 1: ratio is the clear part of the "
+            "diameter, 0.9 for a rim of a tenth"
+        )
+    if rim == Rim():
+        raise RimRangeError(f"{where}: a margin of 0 with a ratio of 1 is no rim")
+    return rim
+
+
 def _parse_system(raw: object) -> SystemSpec:
     s = _obj(raw, "system")
     _check_keys(
@@ -328,6 +389,7 @@ def _parse_system(raw: object) -> SystemSpec:
             "wavelength_tol_um",
             "field_grid",
             "require_real_glass",
+            "rim",
             *_DISTANCE_KEYS,
         },
         "system",
@@ -415,6 +477,7 @@ def _parse_system(raw: object) -> SystemSpec:
         wavelength_tol_um=tols["wavelength_tol_um"],
         field_grid=grid,
         require_real_glass=glass,
+        rim=parse_rim(s.get("rim")),
         **distance,
     )
 

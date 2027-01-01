@@ -14,11 +14,13 @@ only. A lens saved in the window is that configuration, with the table in its
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import math
 import weakref
 from dataclasses import dataclass, replace
 from numbers import Integral, Real
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -35,6 +37,17 @@ _NO_TABLE_TEXT = "One configuration."
 _NO_INDEX_TEXT = "No such configuration."
 _NO_FIT_TEXT = "The surfaces have changed; the table no longer fits."
 _STATES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()  # weak refs
+_OPENED_COUNT = (
+    "Opened from a file with {} configurations; the window shows only one of "
+    "them. Saving over that file deletes the others."
+)
+_OPENED_TABLE = (
+    "Opened from a file with Optiland's own table of configurations, which "
+    "this window does not read. Saving over that file deletes that table."
+)
+_ZOOM_FILE = (
+    "{} is a zoom file{}, and this window cannot open it. Ask the agent to load it."
+)
 
 
 def _is_int(value: Any) -> bool:
@@ -549,3 +562,61 @@ def configuration_state(connector: OptilandConnector) -> ConfigurationState:
     if state is None:
         state = ConfigurationState(connector)
     return state
+
+
+def _read_object(path: str) -> dict | None:
+    """The JSON object of a file; None when it cannot be read or is none."""
+    try:
+        with open(path, encoding="utf-8") as stream:
+            data = json.load(stream)
+    except (OSError, ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _is_table(value: Any) -> bool:
+    """Whether a section of a file's ``gui`` part holds a table."""
+    return isinstance(value, dict) and bool(set(value) - {"schema"})
+
+
+def opened_note(path: str) -> str:
+    """What to say of a file that was opened in the window.
+
+    Args:
+        path: The lens file.
+
+    Returns:
+        The note of a file with Optiland's own table of configurations, else
+        "", also for a file that cannot be read.
+    """
+    gui = (_read_object(path) or {}).get("gui")
+    if not isinstance(gui, dict):
+        return ""
+    theirs = gui.get("configurations")
+    if not _is_table(theirs):
+        return ""
+    entries = theirs.get("configurations")
+    # beside a table of ours the panel shows configurations: no count then
+    ours = _is_table(gui.get("multi_configuration"))
+    if isinstance(entries, list) and len(entries) >= 2 and not ours:
+        return _OPENED_COUNT.format(len(entries))
+    return _OPENED_TABLE
+
+
+def zoom_file_note(path: str) -> str:
+    """What to say of a file that the window could not open.
+
+    Args:
+        path: The file.
+
+    Returns:
+        The note of a zoom file that ``save_lens`` wrote, else "", also for a
+        file that cannot be read.
+    """
+    data = _read_object(path) or {}
+    if not {"optivibe_zoom", "configurations"} <= data.keys():
+        return ""
+    entries = data["configurations"]
+    several = isinstance(entries, list) and len(entries) >= 2
+    count = f" with {len(entries)} configurations" if several else ""
+    return _ZOOM_FILE.format(Path(path).name, count)

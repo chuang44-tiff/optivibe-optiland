@@ -31,8 +31,8 @@ values re-read from the lens; a refused call leaves the lens unchanged.
 | Build | `set_surface` | Change one surface: radius, thickness, material, conic or stop. |
 | Build | `set_asphere` | Give one surface even aspheric terms, or remove them; use aspheres only when the brief allows them. |
 | Build | `image_solve` | Move the image surface to focus when you need the back focus. |
-| Build | `scale_lens` | Scale the whole lens to the brief's focal length in mm. For a near object with fields by height, scale first, then set the distance and the fields. |
-| Build | `set_system` | Set aperture, fields and wavelengths (keep the sample's own f/# and field at first if the brief is faster or wider). |
+| Build | `scale_lens` | Scale the whole lens to the brief's focal length in mm; an EPD, fields by height and the distance of a near object are scaled with it. Scale first, and set the brief's aperture, fields and distance after it. |
+| Build | `set_system` | Set aperture, fields and wavelengths (keep the sample's own f/# and field at first if the brief is faster or wider); `rim` gives the elements a mounting rim. |
 | Build | `set_zoom` | Make a zoom lens: 2 to 8 named positions that differ in some air gaps; `describe_lens` shows the table, `first_order`, `evaluate`, `grade`, `verify_lens` and `render_layout` take a `position`, `save_lens` writes a zoom as a `.json` file that `load_lens` reads back as a zoom, and a tool that does not work on a zoom yet refuses it. `insert_surface`, `remove_surface` and `scale_lens` change every position; a surface whose gap moves is not removed. `optimize` works on all positions at once, with one f2 row per position and one total_track row with a target for all; floors work on a zoom, except `min_edge_air`. For one image size at every position use field_type `paraxial_image_height`; each position then has its own angles. The tolerancing tools work on a zoom too, as one built lens: a tolerance acts at every position. |
 | Build | `starting_points` | Generate lenses from f-number, half field and focal length (optional extra `design`): spherical, object at infinity, F-d-C. All are stored, each with its verdict; compare them and take one that passes. They are starting points, not designs. It cannot be stopped. |
 | Build | `find_glasses` | Look a glass up by name, search an nd/vd range, or rank achromat partners. |
@@ -51,7 +51,7 @@ values re-read from the lens; a refused call leaves the lens unchanged.
 | Check | `tolerance_sensitivity` | Sweep up to 200 tolerances (rows, a table by type, or both) to their two limits and read the change of up to 6 RMS operands, with an RSS estimate; the lens is not changed. An `rms_wavefront` or `rms_spot_size` operand takes `"wavelength": "all"` for a polychromatic limit. |
 | Check | `tolerance_monte_carlo` | Draw all tolerances (rows, a table by type, or both) at once from a seed (2 or 3 sigma) and read operand spread, percentiles and the yield against thresholds; the lens is not changed. Operands as in `tolerance_sensitivity`, `"wavelength": "all"` on either operand included. |
 | Check | `tolerance_inverse` | Find for each tolerance on its own the largest limits that keep every operand within its allowed change (`max_change`): which limits can be loosened, which must be tightened; the lens is not changed. |
-| Improve | `optimize` | One damped least-squares run under a time budget; kept only when no worse and still verifying. |
+| Improve | `optimize` | Damped least squares under a time budget, a second pass included when the first converged; kept only when no worse and still verifying. |
 | Improve | `setup_viewer_optimizer` | Fill the watch window's Optimization panel, for a person who asked to optimize by hand; it runs nothing. |
 | Improve | `ramp_aperture` | Step the aperture (f/#, EPD or object NA, as the lens's aperture type) to a target, optimizing at each step. |
 | Keep | `save_lens` | Write a lens as `.json`, `.zmx`, `.seq` or `.len` at a named path, only when the user asked for a file. |
@@ -84,9 +84,14 @@ Tools used: `analyze`, `build_lens`, `check_lens`, `copy_lens`, `describe_lens`,
    start does at the target speed; otherwise revert to the start. Floors and ceilings
    come from the brief; never move them after a fail. A floor on edge thickness is a
    `min_edge_glass_mm` row with `"comparator": "ge"`: `verify_lens` itself fails only
-   at 0. The row reads the edges at the beam and knows no mounting rim: with a rim
-   beyond the beam a positive element ends thinner, so say the margin you allow for
-   it. A brief's limits on centre thickness and air separation are
+   at 0. Edges are read at the beam, or at the rim when the lens has one
+   (`set_system`): beyond the beam a positive element ends thinner. When the brief
+   names a clear aperture, a mount or a rim, put it in both `set_system` and the
+   `system` of the criteria file (`"rim": {"margin_mm": 0.5, "ratio": 0.9}`, one or
+   both) before the first `optimize`; when it asks for an edge thickness and names no
+   rim, ask the person. The edge floors of `optimize` still hold edges at the beam,
+   not at the rim. A kept lens is checked at the rim: when the `rim` warning comes,
+   act on it before going on. A brief's limits on centre thickness and air separation are
    `min_center_glass_mm`, `min_center_air_mm` and `min_edge_air_mm` rows.
    A brief's f/# for a near object can mean the paraxial one or the working one;
    ask, or say in the report which one was graded. A complete small file, numbers
@@ -188,8 +193,11 @@ Telecentric on the object side: aperture `objectNA`, fields by object height, th
 6. Look at it with `render_layout` (see `## Looking at the lens`): after the first
    verify, at the midpoint of step 5, after any big move, and before `promote_best`.
 7. **Verify and grade against the brief.** `verify_lens` checks the lens itself
-   (edges and air gaps with the beam that fills the real stop; a `real_aiming`
-   warning says they could be judged with a narrower one only);
+   (edges and air gaps at the beam that fills the real stop, or at the rim when the
+   lens has one; a `real_aiming`
+   warning says they could be judged with a narrower one only; a `stop_in_glass`
+   warning says that a free stop stands in the glass next to it, so move the stop or widen
+   that gap);
    `grade(handle, criteria_path)` verifies it against the brief's system and grades
    every row. Read the rows, not the merit. A folded lens gets no image numbers and no
    tolerancing: unfold it (leave out the plane fold mirrors, keep the path lengths) to judge it.
@@ -270,10 +278,10 @@ level" for the nine scalar ones (which must be `None`).
 | `working_fno` | F/# of the traced cone on axis at the primary wavelength | `None` (scalar) | none |
 | `bfd_mm` | mm | `None` (scalar) | none |
 | `total_track_mm` | mm | `None` (scalar) | none |
-| `min_edge_glass_mm` | mm, the smallest edge of all glasses, as `verify_lens` reads it | `None` (scalar) | none |
+| `min_edge_glass_mm` | mm, the smallest edge of all glasses, as `verify_lens` reads it: at the beam, or at the rim when the lens has one (`set_system`) | `None` (scalar) | none |
 | `min_center_glass_mm` | mm, the smallest centre thickness of all glasses | `None` (scalar) | none |
 | `min_center_air_mm` | mm, the smallest air on axis between two elements | `None` (scalar) | none |
-| `min_edge_air_mm` | mm, the smallest air between two elements at the smaller of their two beams, as `verify_lens` judges it | `None` (scalar) | none |
+| `min_edge_air_mm` | mm, the smallest air between two elements at the smaller of their two beams, or at the rim when the lens has one (`set_system`), then also a free stop's distance to the glass; as `verify_lens` judges it | `None` (scalar) | none |
 | `mtf_poly` | 0 to 1, min(T, S) | field, or worst | `frequency_lpmm` (required, > 0) |
 | `rms_wfe_waves` | waves, piston and tilt removed | field, or worst | `wavelength`: `"primary"` (default) or `"worst"` |
 | `rms_wfe_poly_waves` | waves, all wavelengths together: a piston per wavelength and one tilt removed | field, or worst | none |

@@ -709,12 +709,15 @@ def test_both_stages_of_a_near_lens_read_one_color_scale(tmp_path, monkeypatch, 
             _BENDING,
             floors={"min_center_glass": 1.0},
             default_merit={"kind": "wavefront", "rings": 2},
-            maxiter=60,
+            maxiter=200,  # enough for a second pass on both lenses
         )
     )
     assert result["verdict"] == "pass", result["why"]
-    assert [stage["kept"] for stage in result["stages"]] == [True, True]
-    (light, light_rows, _), (_, firm_rows, firm_own) = builds
+    kept = [stage["kept"] for stage in result["stages"]]
+    assert kept[:2] == [True, True] and len(kept) == 4
+    (light, light_rows, _), (_, firm_rows, firm_own), *again = builds
+    # the second pass, light and firm, holds the rows of the first
+    assert [rows for _, rows, _ in again] == [light_rows, light_rows]
     # per field off the axis: one color beside the primary, one axis
     expected = 250.0 / (working_fno(copy.deepcopy(start)) * _BLUE_UM)
     assert light_rows

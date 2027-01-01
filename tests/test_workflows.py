@@ -32,7 +32,7 @@ MATRIX = {
     "windows.yml": ("tests", SUITE, PYTEST),
     "macos.yml": (
         "macos",
-        ["--windows", "--rest --part 1/3", "--rest --part 2/3", "--rest --part 3/3"],
+        ["--windows", "--rest"],
         "uv run --no-sync python ci/mac_ci.py ${{ matrix.part }} --workers 3",
     ),
 }

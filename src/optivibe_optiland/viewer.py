@@ -42,6 +42,7 @@ import socket
 import stat
 import sys
 import tempfile
+import textwrap
 import time
 from collections import deque
 from pathlib import Path
@@ -54,8 +55,13 @@ from optiland.optic import Optic
 
 from optivibe_optiland import main_thread_gc, watch
 from optivibe_optiland._compat import json_safe
+from optivibe_optiland.design.links import gaps_from_positions
 from optivibe_optiland.design.result import numpy_backend
-from optivibe_optiland.multiconfig import ConfigurationTable
+from optivibe_optiland.multiconfig import (
+    ConfigurationTable,
+    opened_note,
+    zoom_file_note,
+)
 from optivibe_optiland.viewer_dock import TabbedDock, join_design_workspace
 
 if TYPE_CHECKING:
@@ -83,6 +89,9 @@ KEPT_NOTE = (
 DROPPED_NOTE = " The oldest was dropped: at most 8 are kept."
 MAX_KEPT = 8
 BAD_LENS_NOTE = "bad lens update"
+_ANOTHER_NAME = " Use Save As with another name."
+# Optiland cuts a longer text of a toast unless it comes broken into lines
+_TOAST_LINE_CHARS = 30
 PLAIN_NOTE = (
     "The agent now shows a plain lens, not the zoom from before, so there is no "
     "table. Ask it for the zoom to get the table back."
@@ -193,11 +202,13 @@ def _load_gui() -> SimpleNamespace | None:
         from optiland_gui.run_gui import create_application
         from optiland_gui.services.file_service import json_inf_nan_hook
         from optiland_gui.widgets.custom_dock_widget import CustomDockWidget
+        from optiland_gui.widgets.toast import ToastWidget
         from PySide6.QtCore import Qt, QTimer
         from PySide6.QtNetwork import QHostAddress, QTcpServer
         from PySide6.QtWidgets import (
             QApplication,
             QFrame,
+            QGraphicsOpacityEffect,
             QLabel,
             QMenuBar,
             QPushButton,
@@ -222,6 +233,8 @@ def _load_gui() -> SimpleNamespace | None:
         QApplication=QApplication,
         CustomDockWidget=CustomDockWidget,
         QFrame=QFrame,
+        QGraphicsOpacityEffect=QGraphicsOpacityEffect,
+        ToastWidget=ToastWidget,
         QLabel=QLabel,
         QMenuBar=QMenuBar,
         QPushButton=QPushButton,
@@ -797,7 +810,11 @@ class WatchViewer:
             blocker = _startup_blocker(self._root)
             if blocker is not None:
                 raise ViewerRefused(blocker)
-            # only now, so that a refused start never touches the panel
+            # only now, so that a refused start never touches the lens or panel
+            signal = getattr(connector, "opticLoaded", None)
+            if signal is not None:  # first, so that our panels see the gaps
+                signal.connect(self._take_gaps)
+                self._zoom_links.append((signal, self._take_gaps))
             self._build_configurations()
             self._join_built_docks()
             self._refresh_zoom_line()  # the window may hold a table already
@@ -1812,6 +1829,12 @@ class WatchViewer:
         self.zoom_label.setText(line)
         self.zoom_label.setVisible(bool(line))
 
+    def _take_gaps(self) -> None:
+        """Set the gaps of the lens that just came in from its positions."""
+        # Older files hold no thickness, and the first edit would close the other
+        # gaps. This can go when Optiland's ``Optic.from_dict`` does it.
+        gaps_from_positions(self._connector.get_optic())
+
     def _on_optic_loaded(self) -> None:
         """Another lens: the agent's words are not about it.
 
@@ -1821,6 +1844,33 @@ class WatchViewer:
         self._refresh_zoom_line()
         if self._panel is not None:
             self._panel.set_empty_text("")
+        if self._connector.get_current_filepath():
+            # an undo marks the document as modified only after this signal, and
+            # what Optiland says of an opening comes after it too
+            self._gui.QTimer.singleShot(0, self._dock, self._note_file)
+
+    def _note_file(self) -> None:
+        """Say what the file of the lens on screen holds and the window does not."""
+        if self._shutdown_done:
+            return
+        path = self._connector.get_current_filepath()
+        note = opened_note(path) if path else ""
+        if not note:
+            return
+        self._panel.set_empty_text(note)
+        # a lens just opened is not modified; after an undo it is
+        if not self._connector.is_modified():
+            text = textwrap.fill(note + _ANOTHER_NAME, _TOAST_LINE_CHARS)
+            self._toast(text, "warning")
+
+    def _on_file_job_ended(self, result: Any) -> None:
+        """Name a zoom file that the window could not open."""
+        request = result.request
+        if request.target != "file-open" or result.status != "failed":
+            return
+        note = zoom_file_note(request.context.path)
+        if note:
+            self._toast(textwrap.fill(note, _TOAST_LINE_CHARS), "error")
 
     def _apply_missed(self) -> None:
         """Note an agent lens that could not be shown."""
@@ -2794,10 +2844,11 @@ class WatchViewer:
         self._panel = gui.MultiConfigurationPanel(self._connector, view=view)
         # the glasses of a zoom keep one size in that view's drawing
         self._equal_sizes = gui.EqualSizes(self._connector, view, self._panel)
-        # the line under the STOP button follows the table and other lenses
+        # the STOP button's line follows table and lens; a failed opening is named
         for signal, slot in (
             (self._panel.tableChanged, self._refresh_zoom_line),
             (self._connector.opticLoaded, self._on_optic_loaded),
+            (self._connector.calculation_jobs.finished, self._on_file_job_ended),
         ):
             signal.connect(slot)
             self._zoom_links.append((signal, slot))
@@ -2836,9 +2887,21 @@ class WatchViewer:
 
     def _toast_refusal(self, reason: str) -> None:
         """Say in Optiland's own toast why a switch was refused."""
+        self._toast(reason, "info")
+
+    def _toast(self, text: str, severity: str) -> None:
+        """Show ``text``, as it reads, in Optiland's own toast."""
         toasts = getattr(self._connector, "toast_manager", None)
-        if toasts is not None:
-            toasts.notify(self._gui.literal_text(reason), "info")
+        if toasts is None:
+            return
+        older = self._window.findChildren(self._gui.ToastWidget)
+        toasts.notify(self._gui.literal_text(text), severity)
+        # Optiland ends the fading in of a toast when another comes, and one
+        # left invisible still takes the clicks
+        for toast in older:
+            effect = toast.graphicsEffect()
+            if isinstance(effect, self._gui.QGraphicsOpacityEffect):
+                effect.setOpacity(1.0)
 
     def _remove_switch(self) -> None:
         """Take the switch out of the title bar again; safe at any point."""

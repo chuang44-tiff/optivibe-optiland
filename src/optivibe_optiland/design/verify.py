@@ -26,6 +26,7 @@ import optiland.backend as be
 from optiland.diagnostics import Severity, check_system
 from optiland.distribution import create_distribution
 from optiland.materials import IdealMaterial, Material
+from optiland.rays.ray_aiming import create_ray_aimer
 
 from optivibe_optiland.design.result import (
     AirSpace,
@@ -45,11 +46,15 @@ if TYPE_CHECKING:
 
 __all__ = [
     "Beams",
+    "Rim",
+    "RimShape",
     "element_edge",
     "in_air",
     "largest_semi_diameters",
     "object_distance",
+    "rim_shape",
     "scope_refusal",
+    "shape_edge",
     "telecentric_problems",
     "trace_beams",
     "traced_semi_diameters",
@@ -62,6 +67,8 @@ _RING_RAYS = 36
 _HEXAPOLAR_RINGS = 8
 # the angle in degrees from which a telecentric setting does not hold
 _TELECENTRIC_ANGLE = 0.1
+# of the axial beam the aperture asks for, what a lens lets in at the least
+_AXIAL_LEAST = 0.99
 # said before the reason when that setting does not hold and an edge fails; it
 # names no beam: a size can be of the paraxial aiming or given from outside
 _TELECENTRIC_EDGES = (
@@ -72,6 +79,7 @@ _SCOPE = (
     "the supported scope (angle, paraxial image height, object height or real image "
     "height fields, and an EPD, imageFNO or objectNA aperture)"
 )
+_NO_RIM_ON_MIRRORS = "a rim is for lenses without mirrors; take the rim off"
 # by the class name of the lens's field definition: the SystemSpec field type
 _FIELD_TYPES = {
     "AngleField": "angle",
@@ -298,7 +306,9 @@ def _telecentric_note(lens: Optic) -> str | None:
     )
 
 
-def scope_refusal(lens: Optic, system: SystemSpec | None = None) -> str | None:
+def scope_refusal(
+    lens: Optic, system: SystemSpec | None = None, *, rim: Rim | None = None
+) -> str | None:
     """Say why ``verify_system`` cannot check a lens at all.
 
     Nothing is traced. A field type that is not the task's is not asked here:
@@ -307,14 +317,19 @@ def scope_refusal(lens: Optic, system: SystemSpec | None = None) -> str | None:
     Args:
         lens: A lens with an aperture, fields, wavelengths and a primary one. It
             is not modified.
-        system: What the lens must match, of which the aperture type is read.
+        system: What the lens must match, of which the aperture type and the rim
+            are read.
+        rim: The mounting rim; None takes that of ``system``.
 
     Returns:
         The reason ``verify_system`` answers "refused" with, or None for a lens
         inside the supported scope.
     """
     problems = _scope_problems(lens, system)
-    return f"outside {_SCOPE}: " + "; ".join(problems) if problems else None
+    if problems:
+        return f"outside {_SCOPE}: " + "; ".join(problems)
+    rim = rim or getattr(system, "rim", None)
+    return _NO_RIM_ON_MIRRORS if rim is not None and _reflective(lens) else None
 
 
 class _Traces:
@@ -638,6 +653,71 @@ def _height_note(lens: Optic) -> str | None:
     )
 
 
+def _axial_judged(lens: Optic) -> bool:
+    """Whether the three axial rays of a lens say how wide its beam is.
+
+    Not when a surface up to and with the stop is decentered, tilted or placed in a
+    coordinate system of its own. With a field by real image height the axial ray
+    is the one that meets the image at 0, so there every surface counts.
+    """
+    end = lens.surfaces.stop_index + 1
+    if _field_type(lens) == "RealImageHeightField":
+        end = None
+    return all(
+        cs.reference_cs is None
+        and all(_f(v) == 0.0 for v in (cs.x, cs.y, cs.rx, cs.ry, cs.rz))
+        for cs in (s.geometry.cs for s in lens.surfaces.surfaces[:end])
+    )
+
+
+def _axial_share(lens: Optic) -> float | None:
+    """Return how much of the axial beam the aperture asks for fills the stop.
+
+    Real ray aiming takes the radius of the stop from the real marginal ray. Where
+    the edge of the pupil folds back, that ray lands near the centre of the stop,
+    and the narrow beam that fills such a stop traces without a lost ray. So the
+    rays of the field (0, 0) at Py = 0, 1 and -1 are aimed with robust aiming,
+    whatever aiming the lens has, and taken to the plane of the entrance pupil.
+
+    Two limits: a lens with a pupil at or behind its object, or at infinity, is
+    not judged; and vignetting factors are not known to the aimer.
+
+    Args:
+        lens: The lens. Its rays stay on the surfaces up to the stop, and the
+            ``EPD`` and ``EPL`` of its paraxial object are set to their methods.
+
+    Returns:
+        The larger distance of the two outer rays from the middle one over half
+        the entrance pupil diameter; 1 for a sound lens. None when the lens is
+        not judged, or when anything raises or is not finite.
+    """
+    try:
+        if not _axial_judged(lens):
+            return None
+        rays = create_ray_aimer("robust", lens).aim_rays(
+            (0.0, 0.0),
+            _f(lens.primary_wavelength),
+            (be.zeros(3), be.array([0.0, 1.0, -1.0])),
+        )
+        x, y, z, across, up, along = (_arr(v) for v in rays)
+        reach = np.zeros(3)
+        if math.isfinite(object_distance(lens)):
+            reach = _f(lens.paraxial.entrance_pupil_axial_position()) - z
+            if not (reach > 0.0).all():
+                return None
+        if not (along > 0.0).all():
+            return None
+        x, y = x + across / along * reach, y + up / along * reach
+        wide = np.hypot(x[1:] - x[0], y[1:] - y[0])
+        asked = abs(_f(lens.paraxial.EPD()))
+        if not math.isfinite(asked):  # a share of 0 would call such a lens narrow
+            return None
+        share = 2.0 * float(wide.max()) / asked
+    except Exception:  # noqa: BLE001 - what a broken lens does, the traces say
+        return None
+    return share if math.isfinite(share) else None
+
+
 @dataclass(frozen=True)
 class Beams:
     """What the rays of one lens say, so that it can be judged more than once.
@@ -656,6 +736,9 @@ class Beams:
             when a trace failed.
         telecentric_note: The ``telecentric`` warning, when the stop of a lens
             set as telecentric in object space does not make it so; else None.
+        axial_share: How much of the axial beam the aperture asks for fills the
+            stop, with robust aiming; None when a trace failed or the lens is not
+            judged.
     """
 
     failures: tuple[Check, ...]
@@ -664,6 +747,7 @@ class Beams:
     aiming_note: str | None
     height_note: str | None = None
     telecentric_note: str | None = None
+    axial_share: float | None = None
 
 
 def _beams(lens: Optic) -> Beams:
@@ -673,6 +757,8 @@ def _beams(lens: Optic) -> Beams:
     of one that lost a ray, each surface has the larger of the two.
     """
     wavelengths = [float(w) for w in lens.wavelengths.get_wavelengths()]
+    # first: it leaves rays on the surfaces up to the stop, which the traces replace
+    share = _axial_share(lens)
     traces = _trace_all(lens, wavelengths, float(lens.primary_wavelength))
     radii = None if traces.failures else traces.radii
     aiming_note = None
@@ -691,6 +777,7 @@ def _beams(lens: Optic) -> Beams:
         aiming_note,
         None if traces.failures else _height_note(lens),
         _telecentric_note(lens),
+        None if traces.failures else share,
     )
 
 
@@ -867,16 +954,298 @@ def _rim_warning(
     )
 
 
+@dataclass(frozen=True)
+class Rim:
+    """The mounting rim of the elements: how far a glass goes beyond its beam.
+
+    Attributes:
+        margin_mm: What the rim adds to the semi-diameter of the beam, in mm.
+        ratio: The clear part of the diameter, above 0 and at most 1.
+    """
+
+    margin_mm: float = 0.0
+    ratio: float = 1.0
+
+    def to_dict(self) -> dict[str, float]:
+        """The two numbers, as answers and files of ours hold them."""
+        return {"margin_mm": self.margin_mm, "ratio": self.ratio}
+
+    def size(self, beam: float) -> float:
+        """The semi-diameter of a glass whose beam has the semi-diameter ``beam``.
+
+        Args:
+            beam: The semi-diameter of the beam in mm.
+
+        Returns:
+            The larger of ``beam + margin_mm`` and ``beam / ratio``.
+        """
+        return max(beam + self.margin_mm, beam / self.ratio)
+
+
+@dataclass(frozen=True)
+class RimShape:
+    """The sizes of the glasses of a lens and how far out its faces are curved.
+
+    Attributes:
+        sizes: The semi-diameter in mm of each glass, by its front surface.
+        cuts: Per face of a glass, the height in mm it is curved out to; it is
+            flat beyond.
+        rings: The hollow faces that are cut at their beam because they have no
+            sag further out, with that height.
+        unmade: The faces that cannot be made with these sizes, with why.
+    """
+
+    sizes: Mapping[int, float]
+    cuts: Mapping[int, float]
+    rings: Mapping[int, float]
+    unmade: Mapping[int, str]
+
+
+@on_numpy
+def rim_shape(lens: Optic, radii: Mapping[int, float], rim: Rim) -> RimShape:
+    """The shape of the elements of a lens at a mounting rim.
+
+    A glass is as large as the rim makes the larger beam of its two faces. A face
+    shared by two glasses is curved out to the smaller of their sizes. A hollow
+    face, one that makes its glass thicker outwards, is curved out to the rim of
+    its own beam at the most. Any other face is curved out to its glass's size.
+
+    Args:
+        lens: The lens. It is not modified.
+        radii: Surface index to the semi-diameter in mm of its beam.
+        rim: The rim; ``Rim()`` adds nothing to the beams.
+
+    Returns:
+        The sizes and cuts. A dummy, a stop with air on both sides and the other
+        surfaces that bound no glass are in neither.
+    """
+    surfaces = lens.surfaces.surfaces
+    slabs = _glass_slabs(lens)
+    sizes = {k: rim.size(max(radii.get(k, 0.0), radii.get(k + 1, 0.0))) for k in slabs}
+    cuts: dict[int, float] = {}
+    rings: dict[int, float] = {}
+    unmade: dict[int, str] = {}
+
+    def sag(face: int, height: float) -> float:
+        return _f(surfaces[face].geometry.sag(0.0, height))
+
+    for k in sorted({face for slab in slabs for face in (slab, slab + 1)}):
+        own = [slab for slab in (k - 1, k) if slab in sizes]
+        beam = radii.get(k, 0.0)
+        cut = min(sizes[slab] for slab in own)
+        height = cut
+        try:
+            hollow = False
+            if len(own) == 1:
+                # a face without a beam and a rim without a margin: a little way out
+                height = rim.size(beam) or 1e-3 * cut
+                bend = sag(k, height)
+                if not math.isfinite(bend):
+                    height = beam
+                    bend = sag(k, height)
+                hollow = bend < 0.0 if own[0] == k else bend > 0.0
+                if hollow:
+                    cut = min(cut, rim.size(beam))
+            height = cut
+            if not math.isfinite(sag(k, cut)):
+                if hollow and math.isfinite(sag(k, beam)):
+                    cut = rings[k] = beam
+                else:
+                    unmade[k] = (
+                        f"surface {k} ends before the rim of {cut:.2f} mm: weaken it "
+                        "or give a smaller rim"
+                    )
+        except Exception as exc:  # noqa: BLE001 - a broken face must become a verdict
+            unmade[k] = (
+                f"surface {k}: sag at height {height:.3f} mm raised "
+                f"{type(exc).__name__}: {str(exc)[:80]}"
+            )
+        cuts[k] = cut
+    return RimShape(sizes, cuts, rings, unmade)
+
+
+def shape_edge(
+    surfaces: Sequence,
+    first: int,
+    last: int,
+    *,
+    heights: Iterable[float],
+    cuts: Mapping[int, float],
+) -> tuple[object, float]:
+    """The smallest distance between two faces at some heights, glass or air.
+
+    A face is curved out to its cut and flat beyond; a surface without a cut, a
+    free stop, is flat. The value is a scalar of the current backend and keeps
+    its slope.
+
+    Args:
+        surfaces: The lens's surfaces.
+        first: The front face.
+        last: The face behind it; the thicknesses between the two are summed.
+        heights: The heights to read, in mm.
+        cuts: The height in mm each face is curved out to, by surface.
+
+    Returns:
+        The distance in mm and the height it was found at, the smallest height
+        of equal ones. A distance that is not finite comes before every other.
+    """
+    between = sum(surfaces[i].thickness for i in range(first, last))
+
+    def sag(face: int, height: float) -> object:
+        if face not in cuts:
+            return 0.0
+        return surfaces[face].geometry.sag(0.0, min(height, cuts[face]))
+
+    found = [
+        (between + sag(last, height) - sag(first, height), height)
+        for height in sorted(set(heights))
+    ]
+
+    def order(item: tuple[object, float]) -> float:
+        value = _f(item[0])
+        return value if math.isfinite(value) else -math.inf
+
+    return min(found, key=order)
+
+
+def _shape_space(
+    surfaces: Sequence,
+    first: int,
+    last: int,
+    shape: RimShape,
+    heights: Iterable[float],
+) -> AirSpace:
+    """The air between two faces of a shape, read at ``heights``."""
+    heights = sorted(set(heights))
+    t = sum(_f(surfaces[i].thickness) for i in range(first, last))
+    error = "; ".join(shape.unmade[k] for k in (first, last) if k in shape.unmade)
+    if not error:
+        try:
+            value, height = shape_edge(
+                surfaces, first, last, heights=heights, cuts=shape.cuts
+            )
+            edge = _f(value)
+        except Exception as exc:  # noqa: BLE001 - a broken face must become a verdict
+            error = (
+                f"air space s{first}-s{last}: sag at height {heights[-1]:.3f} mm "
+                f"raised {type(exc).__name__}: {str(exc)[:80]}"
+            )
+        else:
+            edge = edge if math.isfinite(edge) else None
+            return AirSpace(first, last, t, edge, height)
+    return AirSpace(first, last, t, None, heights[-1], error)
+
+
+def _stop_gaps(lens: Optic) -> list[tuple[int, int]]:
+    """A free stop and the nearest glass face on each side of it.
+
+    A stop is free when the media on both its sides are air. Dummies between it
+    and a glass are passed over.
+
+    Args:
+        lens: The lens. It is not modified.
+
+    Returns:
+        ``(first, last)`` per side that has a glass, one of the two the stop.
+    """
+    surfaces = lens.surfaces.surfaces
+    wl = lens.primary_wavelength
+    air = [_is_air(s.material_post, wl) for s in surfaces]
+    stop = lens.surfaces.stop_index
+    if not (0 < stop < len(surfaces) - 1 and air[stop - 1] and air[stop]):
+        return []
+    before = next((k for k in range(stop - 1, 1, -1) if not air[k - 1]), None)
+    behind = next((k for k in range(stop + 1, len(surfaces) - 1) if not air[k]), None)
+    found = [] if before is None else [(before, stop)]
+    return found if behind is None else [*found, (stop, behind)]
+
+
+def _stop_spaces(lens: Optic, shape: RimShape) -> list[AirSpace]:
+    """The distance of a free stop to the glass on each side, at its face's cut."""
+    surfaces = lens.surfaces.surfaces
+    stop = lens.surfaces.stop_index
+    return [
+        _shape_space(
+            surfaces,
+            first,
+            last,
+            shape,
+            [shape.cuts[first if last == stop else last]],
+        )
+        for first, last in _stop_gaps(lens)
+    ]
+
+
+def _stop_glass(space: AirSpace, stop: int) -> int:
+    """The front surface of the glass a free stop's space belongs to."""
+    return space.last if space.first == stop else space.first - 1
+
+
+def _stop_warnings(lens: Optic, spaces: Sequence[AirSpace], rim: bool) -> list[str]:
+    """One ``stop_in_glass`` warning per side on which the free stop is in the glass."""
+    stop = lens.surfaces.stop_index
+    where = ", at the rim" if rim else ""
+    return [
+        f"stop_in_glass: the free stop at surface {stop} stands in the glass of "
+        f"surface {_stop_glass(s, stop)}: distance "
+        f"{s.edge_mm:.4f} mm at {s.height_mm:.3f} mm{where}. Move the stop, or widen "
+        "the gap on that side."
+        for s in spaces
+        if s.edge_mm is not None and s.edge_mm <= 0.0
+    ]
+
+
+def _shape_glass(
+    surfaces: Sequence, k: int, shape: RimShape
+) -> tuple[Check, GlassEdge]:
+    """Judge the edge of one glass of a shape at a mounting rim."""
+    t = _f(surfaces[k].thickness)
+    size = shape.sizes[k]
+    name = f"edge_thickness_s{k}"
+    why = "; ".join(shape.unmade[f] for f in (k, k + 1) if f in shape.unmade)
+    if not why:
+        try:
+            value, height = shape_edge(
+                surfaces,
+                k,
+                k + 1,
+                heights=[shape.cuts[k], shape.cuts[k + 1], size],
+                cuts=shape.cuts,
+            )
+            edge = _f(value)
+        except Exception as exc:  # noqa: BLE001 - a broken face must become a verdict
+            why = (
+                f"sag at height {size:.3f} mm raised {type(exc).__name__}: "
+                f"{str(exc)[:80]}"
+            )
+        else:
+            why = f"edge thickness of the element at surface {k} is not finite"
+            if math.isfinite(edge):
+                where = f"at {height:.3f} mm, rim {size:.3f} mm"
+                found = GlassEdge(k, edge, where)
+                if edge <= 0.0:
+                    why = (
+                        f"edge thickness {edge:.4f} mm <= 0 {where} (centre "
+                        f"{t:.4f} mm, surfaces {k}-{k + 1})"
+                    )
+                    return Check(name, "fail", why), found
+                why = f"edge thickness {edge:.4f} mm {where}"
+                return Check(name, "pass", why), found
+    return Check(name, "fail", why), GlassEdge(k, None, "")
+
+
 def _thickness_checks(
     lens: Optic,
     slabs: list[int],
     radii: Mapping[int, float] | None,
     edges: list[GlassEdge] | None = None,
+    *,
+    shape: RimShape | None = None,
 ) -> tuple[list[Check], list[str]]:
     """Check each element's centre and edge; also the flat rims that were used.
 
     ``edges``, when given, gets one entry per glass, and none when ``radii`` is
-    None.
+    None. With the ``shape`` of a mounting rim the edges are read there.
     """
     checks: list[Check] = []
     rims: list[str] = []
@@ -895,6 +1264,11 @@ def _thickness_checks(
             found.append(GlassEdge(k, None, ""))
             continue
         if radii is None:
+            continue
+        if shape is not None:
+            check, entry = _shape_glass(surfaces, k, shape)
+            checks.append(check)
+            found.append(entry)
             continue
         h = max(radii.get(k, 0.0), radii.get(k + 1, 0.0))
         short = None
@@ -955,6 +1329,12 @@ def _thickness_checks(
                     f"edge thickness {edge:.4f} mm {where}",
                 )
             )
+    if shape is not None:
+        rims = [
+            f"edge_rim: surface {k} ends before its rim, so it is read with a flat "
+            f"ring from {height:.2f} mm on"
+            for k, height in sorted(shape.rings.items())
+        ]
     if edges is not None and radii is not None:
         edges.extend(found)
     return checks, rims
@@ -1003,7 +1383,12 @@ def _air_gaps(lens: Optic) -> list[tuple[int, int]]:
     return found
 
 
-def _air_spaces(lens: Optic, radii: Mapping[int, float] | None) -> list[AirSpace]:
+def _air_spaces(
+    lens: Optic,
+    radii: Mapping[int, float] | None,
+    *,
+    shape: RimShape | None = None,
+) -> list[AirSpace]:
     """Read every air space between two elements on axis and at its edge.
 
     ``edge = t + sag_last(0, h) - sag_first(0, h)``, ``t`` is the summed
@@ -1011,12 +1396,15 @@ def _air_spaces(lens: Optic, radii: Mapping[int, float] | None) -> list[AirSpace
     (two separate elements overlap only out to the smaller radius). Scope: sag
     is taken as monotonic over ``0..h``, so the clearance is at least
     ``min(axis, edge)``; an interior minimum of a meniscus air space is out of
-    scope.
+    scope. With the ``shape`` of a mounting rim ``h`` is the smaller of the two
+    elements' sizes, and the smallest is taken there and at the two cuts, as far
+    as they lie inside ``h``.
 
     Args:
         lens: The lens. It is not modified.
         radii: The traced semi-diameters per surface, or ``None`` when a
             trace failed.
+        shape: The shape at a mounting rim, else None.
 
     Returns:
         One record per space of :func:`_air_gaps`; none when a trace failed
@@ -1027,6 +1415,11 @@ def _air_spaces(lens: Optic, radii: Mapping[int, float] | None) -> list[AirSpace
     surfaces = lens.surfaces.surfaces
     found: list[AirSpace] = []
     for k, last in _air_gaps(lens):
+        if shape is not None:
+            h = min(shape.sizes[k - 1], shape.sizes[last])
+            heights = [min(shape.cuts[k], h), min(shape.cuts[last], h), h]
+            found.append(_shape_space(surfaces, k, last, shape, heights))
+            continue
         t = sum(_f(surfaces[i].thickness) for i in range(k, last))
         h = min(radii.get(k, 0.0), radii.get(last, 0.0))
         try:
@@ -1044,7 +1437,12 @@ def _air_spaces(lens: Optic, radii: Mapping[int, float] | None) -> list[AirSpace
     return found
 
 
-def _air_space_checks(lens: Optic, radii: Mapping[int, float] | None) -> list[Check]:
+def _air_space_checks(
+    lens: Optic,
+    radii: Mapping[int, float] | None,
+    *,
+    shape: RimShape | None = None,
+) -> list[Check]:
     """Check the air spaces between two elements for touch or crossing.
 
     For a judged space the air must be more than 0 on axis and at the edge.
@@ -1053,6 +1451,7 @@ def _air_space_checks(lens: Optic, radii: Mapping[int, float] | None) -> list[Ch
         lens: The lens to check. It is not modified.
         radii: The traced semi-diameters per surface, or ``None`` when a
             trace failed.
+        shape: The shape at a mounting rim, else None.
 
     Returns:
         One failing check per judged space whose on-axis or edge thickness is
@@ -1060,7 +1459,7 @@ def _air_space_checks(lens: Optic, radii: Mapping[int, float] | None) -> list[Ch
         the space's first surface ``k``.
     """
     checks: list[Check] = []
-    for space in _air_spaces(lens, radii):
+    for space in _air_spaces(lens, radii, shape=shape):
         k, last, t, edge = space.first, space.last, space.centre_mm, space.edge_mm
         if space.error:
             why = space.error
@@ -1072,10 +1471,13 @@ def _air_space_checks(lens: Optic, radii: Mapping[int, float] | None) -> list[Ch
                 "elements touch or cross at the vertex"
             )
         elif edge <= 0.0:
+            at = f"semi-diameter {space.height_mm:.3f} mm"
+            if shape is not None:
+                size = min(shape.sizes[k - 1], shape.sizes[last])
+                at = f"{space.height_mm:.3f} mm, rim {size:.3f} mm"
             why = (
-                f"air space s{k}-s{last} edge {edge:.4f} mm <= 0 at "
-                f"semi-diameter {space.height_mm:.3f} mm (air {t:.4f} mm on axis): "
-                "the elements touch or cross"
+                f"air space s{k}-s{last} edge {edge:.4f} mm <= 0 at {at} (air "
+                f"{t:.4f} mm on axis): the elements touch or cross"
             )
         else:
             continue
@@ -1258,6 +1660,8 @@ def verify_system(
     system: SystemSpec | None = None,
     at_least: Mapping[int, float] | None = None,
     beams: Beams | None = None,
+    *,
+    rim: Rim | None = None,
 ) -> SystemReport:
     """Check that a lens is traceable and, optionally, matches a task's system spec.
 
@@ -1274,6 +1678,14 @@ def verify_system(
     the sizes are those of the paraxial aiming and the warning ``real_aiming`` says
     so. Every other check and the vignetted share come from the lens's own aiming.
 
+    A lens that lets in less than 99 % of the axial beam its aperture asks for
+    fails ``axial_beam``: its pupil folds back, and the beam that is traced and
+    sized is the narrower one (see ``Beams.axial_share``).
+
+    With a mounting rim the edges of the glasses and the air spaces are read on the
+    shape of :func:`rim_shape`, built from those sizes. With or without one, a
+    ``stop_in_glass`` warning says when a free stop stands in the glass next to it.
+
     Args:
         lens: The lens to verify.
         system: The aperture, field, object distance and wavelengths the lens must
@@ -1287,11 +1699,14 @@ def verify_system(
         beams: What ``trace_beams`` gave for this lens or an equal copy of it;
             the lens is then not traced again. ``None`` traces it here. The
             answers that need no trace come first, with or without beams.
+        rim: The mounting rim; None takes ``system.rim``. A lens with a mirror
+            is refused with one.
 
     Returns:
         A report whose verdict is ``"pass"``, ``"fail"`` (the lens is broken or does not
         match) or ``"refused"`` (outside the supported scope, so nothing was judged).
     """
+    rim = rim or getattr(system, "rim", None)
     fails, notes = _check_system_checks(lens)
     if fails:
         verdict, why = _verdict(fails)
@@ -1302,9 +1717,10 @@ def verify_system(
             tuple(notes),
             MappingProxyType({}),
             MappingProxyType({}),
+            rim=rim,
         )
 
-    why = scope_refusal(lens, system)
+    why = scope_refusal(lens, system, rim=rim)
     if why is not None:
         return SystemReport(
             "refused",
@@ -1313,6 +1729,7 @@ def verify_system(
             tuple(notes),
             MappingProxyType({}),
             MappingProxyType({}),
+            rim=rim,
         )
 
     field_type = _FIELD_TYPES[_field_type(lens)]
@@ -1332,6 +1749,7 @@ def verify_system(
             tuple(notes),
             MappingProxyType({}),
             MappingProxyType({}),
+            rim=rim,
         )
 
     checks: list[Check] = [
@@ -1358,6 +1776,17 @@ def verify_system(
                 "open",
             )
         )
+    share = beams.axial_share
+    if share is not None and share < _AXIAL_LEAST:
+        checks.append(
+            Check(
+                "axial_beam",
+                "fail",
+                f"on the axis the beam that fills the stop is only {share:.1%} of the "
+                "one the aperture asks for: take a smaller aperture, or put the stop "
+                "further forward, or less power in front of it",
+            )
+        )
     radii = beams.radii
     sizes = radii
     if radii is not None and at_least:
@@ -1365,10 +1794,19 @@ def verify_system(
         for k, size in at_least.items():
             if math.isfinite(size) and size > sizes.get(k, 0.0):
                 sizes[k] = size
+    # without a rim the shape is that of the beams, for the free stop alone
+    shape = None
+    stops: list[AirSpace] = []
+    asked = sizes is not None and not _reflective(lens)
+    if asked and (rim is not None or _stop_gaps(lens)):
+        blade = rim_shape(lens, sizes, rim or Rim())
+        stops = _stop_spaces(lens, blade)
+        shape = None if rim is None else blade
+    at_rim = {} if shape is None else {"shape": shape}
     glass_edges: list[GlassEdge] = []
-    glass_checks, rims = _thickness_checks(lens, slabs, sizes, glass_edges)
+    glass_checks, rims = _thickness_checks(lens, slabs, sizes, glass_edges, **at_rim)
     checks.extend(glass_checks)
-    checks.extend(_air_space_checks(lens, sizes))
+    checks.extend(_air_space_checks(lens, sizes, **at_rim))
     if system is not None:
         checks.extend(_match_checks(lens, system, slabs))
 
@@ -1386,6 +1824,7 @@ def verify_system(
             "multi-element system; move it inside the lens or justify it"
         )
     warns.extend(rims)
+    warns.extend(_stop_warnings(lens, stops, rim is not None))
     if beams.aiming_note is not None:
         warns.append(beams.aiming_note)
     if beams.height_note is not None:
@@ -1407,7 +1846,9 @@ def verify_system(
         MappingProxyType(dict(beams.vignetted)),
         semi,
         tuple(glass_edges),
-        tuple(_air_spaces(lens, sizes)),
+        tuple(_air_spaces(lens, sizes, shape=shape)),
+        rim,
+        () if rim is None else tuple(stops),
     )
 
 

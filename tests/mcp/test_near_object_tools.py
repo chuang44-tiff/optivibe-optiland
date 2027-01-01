@@ -125,7 +125,9 @@ def _seen(lens):
     """What the similar lens has in common with the first, and its spots."""
     full = _number(lens.fields.max_field)
     points = [(_number(f.x) / full, _number(f.y) / full) for f in lens.fields]
-    angles = [_number(lens.paraxial.magnification())]
+    m = _number(lens.paraxial.magnification())
+    # a lens at infinity has no magnification
+    angles = [m] if math.isfinite(m) or not lens.object_surface.is_infinite else []
     for hx, hy in points[1:]:
         lens.trace_generic(hx, hy, 0.0, 0.0, WL)
         group = lens.surfaces
@@ -176,7 +178,8 @@ _FIELD_KEYS = {"field_max_mm_before", "field_max_mm"}
 
 
 def _scaled_warnings(result):
-    return [w for w in result["warnings"] if w.startswith("object_scaled:")]
+    starts = ("object_scaled:", "field_scaled:")
+    return [w for w in result["warnings"] if w.startswith(starts)]
 
 
 @pytest.mark.parametrize(
@@ -198,14 +201,16 @@ def _scaled_warnings(result):
         (CookeTriplet, set(), None),
         (
             lambda: _typed(CookeTriplet(), "paraxial_image_height", (0.0, 8.4, 12.0)),
-            set(),
-            None,
+            _FIELD_KEYS,
+            "field_scaled: the field heights were scaled too: largest field 12 -> "
+            "20.4 mm. If 12 mm is the brief's, set the fields and the aperture "
+            "again with set_system before you optimize.",
         ),
     ],
     ids=["heights", "angles", "infinity", "infinity with heights"],
 )
 def test_the_scale_says_what_else_it_scaled(session, make, keys, text):
-    """Mutations: always; the old value as the new one."""
+    """Mutations: always; the old value as the new one; ``object_scaled`` for both."""
     handle = session._store(make())["handle"]
     result = _scale(session, handle)
     changed = result["changed"]
@@ -215,17 +220,101 @@ def test_the_scale_says_what_else_it_scaled(session, make, keys, text):
         assert changed["object_distance_mm_before"] == pytest.approx(150.0)
         assert changed["object_distance_mm"] == pytest.approx(255.0)
     if _FIELD_KEYS <= keys:
-        assert changed["field_max_mm_before"] == pytest.approx(50.0)
-        assert changed["field_max_mm"] == pytest.approx(85.0)
+        high = 50.0 if _DISTANCE_KEYS <= keys else 12.0
+        assert changed["field_max_mm_before"] == pytest.approx(high)
+        assert changed["field_max_mm"] == pytest.approx(FACTOR * high)
 
 
-def test_image_heights_stay_at_infinity(session):
-    """Mutation: the heights scaled always."""
-    ys = [0.0, 8.4, 12.0]
-    lens = _typed(CookeTriplet(), "paraxial_image_height", ys)
+@pytest.mark.parametrize(
+    "field_type", ["paraxial_image_height", "real_image_height"]
+)
+def test_a_scaled_lens_at_infinity_is_the_similar_lens(session, field_type):
+    """Mutations: the heights left; only y; one type left; a factor scaled."""
+    lens = _typed(CookeTriplet(), field_type, HEIGHTS[field_type])
+    # iterative aiming stops at a miss in mm, which does not scale with the lens
+    lens.ray_tracer.set_aiming("robust")
+    fields = list(lens.fields)
+    fields[1].x = 0.3 * HEIGHTS[field_type][2]
+    for field, vx, weight in zip(fields, (0.0, 0.1, 0.2), (1.0, 2.0, 3.0), strict=True):
+        field.vx, field.vy, field.weight = vx, vx, weight
     handle = session._store(lens)["handle"]
+
+    def rest():
+        return [(f.vx, f.vy, f.weight) for f in session._get(handle).fields]
+
+    def heights():
+        return [(_number(f.x), _number(f.y)) for f in session._get(handle).fields]
+
+    kept, before = rest(), heights()
+    angles, shape, spots = _seen(session._get(handle))
     _scale(session, handle)
-    assert [_number(f.y) for f in session._get(handle).fields] == ys
+    for (x0, y0), (x1, y1) in zip(before, heights(), strict=True):
+        assert (x1, y1) == pytest.approx((FACTOR * x0, FACTOR * y0), rel=1e-12)
+    assert rest() == kept
+    angles_after, shape_after, spots_after = _seen(session._get(handle))
+    assert angles_after == pytest.approx(angles, abs=1e-9)
+    assert shape_after == pytest.approx(shape, abs=1e-9)
+    assert spots_after == pytest.approx([FACTOR * s for s in spots], rel=1e-3)
+
+
+def test_object_heights_are_scaled_at_infinity(session):
+    """Mutation: only the image types."""
+    ys = (0.0, 8.4, 12.0)
+    handle = session._store(_typed(CookeTriplet(), "object_height", ys))["handle"]
+    result = _scale(session, handle)
+    after = [_number(f.y) for f in session._get(handle).fields]
+    assert after == pytest.approx([FACTOR * y for y in ys], rel=1e-12)
+    assert _scaled_warnings(result) == [
+        "field_scaled: the field heights were scaled too: largest field 12 -> "
+        "20.4 mm. If 12 mm is the brief's, set the fields and the aperture again "
+        "with set_system before you optimize."
+    ]
+
+
+def test_a_zoom_at_infinity_keeps_the_angle_of_every_position(session):
+    """Mutations: the heights scaled once per position; left."""
+    field_type = "paraxial_image_height"
+    lens = _typed(CookeTriplet(), field_type, HEIGHTS[field_type])
+    handle = session._store(lens)["handle"]
+    near, far = _thickness(lens, 2), _thickness(lens, 6)
+    session.set_zoom(
+        handle,
+        [
+            {"name": "A", "gaps": {"2": near, "6": far}},
+            {"name": "B", "gaps": {"2": near + 1.0, "6": far - 1.0}},
+        ],
+    )
+
+    def angle(position):
+        view = session._position(handle, position)[0]
+        view.trace_generic(0.0, 1.0, 0.0, 0.0, WL)
+        return _number(view.surfaces.M)
+
+    before = [angle(p) for p in (0, 1)]
+    assert before[0] != pytest.approx(before[1], abs=1e-6)
+    _scale(session, handle)
+    assert [angle(p) for p in (0, 1)] == pytest.approx(before, abs=1e-9)
+
+
+@pytest.mark.parametrize("point", [(0.0, 1e150), (1e150, 0.0)], ids=["y", "x"])
+def test_a_height_that_is_not_finite_is_refused_at_infinity(session, point):
+    """Mutation: the check for near objects only."""
+    field_type = "paraxial_image_height"
+    lens = _typed(CookeTriplet(), field_type, HEIGHTS[field_type])
+    handle = session._store(lens)["handle"]
+    lens = session._get(handle)
+    field = list(lens.fields)[-1]
+    field.x, field.y = point
+    held = list(session._lenses)
+    before = json.dumps(lens.to_dict(), default=str)
+    with pytest.raises(ValueError) as info:
+        _scale(session, handle, 1e10)
+    text = str(info.value)
+    assert text.startswith("[optic_refused] the field heights scaled by "), text
+    assert "would not be finite; the handle is unchanged." in text
+    assert list(session._lenses) == held
+    assert session._get(handle) is lens
+    assert json.dumps(lens.to_dict(), default=str) == before
 
 
 def test_a_zoom_at_a_near_object_is_scaled_at_every_position(session):

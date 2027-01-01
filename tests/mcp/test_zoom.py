@@ -636,7 +636,7 @@ def test_the_verdicts_of_the_positions_combine(session, monkeypatch):
     ):
         left = iter(verdicts)
 
-        def report(lens, at_least=None, beams=None, left=left):
+        def report(lens, at_least=None, beams=None, rim=None, left=left):
             verdict = next(left)
             return {"verdict": verdict, "why": f"w-{verdict}", "warnings": ["careful"]}
 

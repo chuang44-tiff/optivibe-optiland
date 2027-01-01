@@ -23,7 +23,7 @@ import copy
 import hashlib
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -51,6 +51,7 @@ if TYPE_CHECKING:
 
     from optivibe_optiland.design.grade import GradeRow
     from optivibe_optiland.design.result import SystemReport
+    from optivibe_optiland.design.verify import Rim
 
 _MAX_METRICS = 17
 _MAX_FIELDS = 12
@@ -453,6 +454,8 @@ def verify_result(
     lens: Optic,
     at_least: Mapping[int, float] | None = None,
     beams: design_verify.Beams | None = None,
+    *,
+    rim: Rim | None = None,
 ) -> dict[str, Any]:
     """Verify a lens as a system and return the result ``verify_lens`` answers.
 
@@ -464,6 +467,7 @@ def verify_result(
         at_least: Semi-diameters the surfaces have at the least, as
             ``verify_system`` takes them.
         beams: The traced rays of this lens, as ``verify_system`` takes them.
+        rim: The lens's mounting rim, else None.
 
     Returns:
         The verdict and its summary, the checks (each ``pass``, ``fail`` or
@@ -476,7 +480,9 @@ def verify_result(
     """
     require_stop(lens)
     result = _system_report_dict(
-        design_verify.verify_system(lens, system=None, at_least=at_least, beams=beams)
+        design_verify.verify_system(
+            lens, system=None, at_least=at_least, beams=beams, rim=rim
+        )
     )
     note = fold_note(lens)
     if note is not None:
@@ -949,21 +955,29 @@ def _aiming_warning(
         return None
 
 
-def needs_trace(lens: Optic, names: list[str]) -> bool:
+def needs_trace(lens: Optic, names: list[str], rim: Rim | None = None) -> bool:
     """True if these metrics make ``evaluate`` check the system.
 
     A folded lens is refused by the metrics themselves, without a trace, and so
-    is ``min_edge_air_mm`` on a lens with a reflective surface.
+    is ``min_edge_air_mm`` on a lens with a reflective surface or without an air
+    space between two elements; with a mounting rim a free stop beside a glass
+    is such a space, too.
 
     Args:
         lens: The lens to measure.
         names: The metric names asked.
+        rim: The lens's mounting rim, else None.
 
     Returns:
         Whether an edge metric has to trace the lens.
     """
     edges = _EDGE_GLASS_METRIC in names or (
-        _EDGE_AIR_METRIC in names and not design_verify._reflective(lens)
+        _EDGE_AIR_METRIC in names
+        and not design_verify._reflective(lens)
+        and bool(
+            design_verify._air_gaps(lens)
+            or (rim is not None and design_verify._stop_gaps(lens))
+        )
     )
     return edges and fold_note(lens) is None
 
@@ -1014,6 +1028,8 @@ def evaluate_result(
     frequencies: Any = None,
     at_least: Mapping[int, float] | None = None,
     beams: design_verify.Beams | None = None,
+    *,
+    rim: Rim | None = None,
 ) -> dict[str, Any]:
     """Measure the named metrics on a lens and return the ``evaluate`` result.
 
@@ -1035,13 +1051,16 @@ def evaluate_result(
             ``verify_system`` takes them; only ``min_edge_glass_mm`` and
             ``min_edge_air_mm`` use them.
         beams: The traced rays of this lens, as ``verify_system`` takes them.
+        rim: The lens's mounting rim; the two edge metrics are read there.
 
     Returns:
         The ``system`` the metrics were measured against, the ``rows`` and
         ``warnings``: when ``min_edge_glass_mm`` or ``min_edge_air_mm`` is asked
         of a lens that is not folded (for the air edge alone also with no
-        reflective surface), the ``real_aiming`` one of its system check, and
-        with the glass edge its ``edge_rim`` ones, then one per ``mtf_poly``
+        reflective surface and with an air space between two elements, or with a
+        rim a free stop beside a glass), the ``real_aiming`` one of its system
+        check, and with the glass edge, or with a rim either edge, its
+        ``edge_rim`` ones, then one per ``mtf_poly``
         row whose value lateral color or a blur too wide for its PSF window makes
         unreliable, in row order, then at most one ``ray_aiming`` warning, when
         rays aimed at the real stop change a spot, a wavefront, ``working_fno``,
@@ -1062,16 +1081,17 @@ def evaluate_result(
     """
     names, given, steps, system = check_evaluate(lens, metrics, fields, frequencies)
     fractions = given if given is not None else _field_fractions(lens, system)
+    system = replace(system, rim=rim)  # what a metric without a report reads
 
     rows = []
     warnings = []
     report = None
     real_aiming = None
-    if needs_trace(lens, names):
-        report = design_verify.verify_system(lens, None, at_least, beams)
-        # the flat rims bear on the glass edges alone
+    if needs_trace(lens, names, rim):
+        report = design_verify.verify_system(lens, None, at_least, beams, rim=rim)
+        # without a rim the flat rims bear on the glass edges alone
         bearing = ("real_aiming:",)
-        if _EDGE_GLASS_METRIC in names:
+        if _EDGE_GLASS_METRIC in names or rim is not None:
             bearing += ("edge_rim:",)
         warnings = [n for n in report.warnings if n.startswith(bearing)]
         if any(n.startswith("real_aiming:") for n in warnings):
@@ -1146,6 +1166,9 @@ def grade_result(
     source: str,
     at_least: Mapping[int, float] | None = None,
     beams: design_verify.Beams | None = None,
+    *,
+    rim: Rim | None = None,
+    handle: str = "",
 ) -> dict[str, Any]:
     """Grade a lens against the bytes of a criteria file.
 
@@ -1161,18 +1184,24 @@ def grade_result(
         at_least: Semi-diameters the surfaces have at the least, as
             ``verify_system`` takes them.
         beams: The traced rays of this lens, as ``verify_system`` takes them.
+        rim: The lens's mounting rim, used when the file names none.
+        handle: The lens's handle, for the call a ``rim_differs`` warning gives.
 
     Returns:
         The verdict and its summary, whether the criteria were approved, the
         sha256 of the bytes, the system report the rows were graded under,
-        one row per criterion and ``warnings``: one per row not graded because
-        its MTF is unreliable, in row order, then at most one ``ray_aiming``
+        ``rim`` (``margin_mm`` and ``ratio`` of the file's rim, else the lens's,
+        there only when one of them has it), one row per criterion and
+        ``warnings``: one per row not graded because its MTF is unreliable, in
+        row order, then at most one ``ray_aiming``
         warning, when rays aimed at the real stop change a spot, a wavefront,
         ``working_fno``, a chief-ray angle or the spot behind an MTF, or when one of
         them is "Not compared" because iterative aiming gave no value, then one
         ``paraxial_fno`` warning when
         the lens has a finite object, the system check passed, and a graded row
-        measures ``fno`` or the file's ``aperture_type`` is FNO; else empty.
+        measures ``fno`` or the file's ``aperture_type`` is FNO, then one
+        ``rim_differs`` warning when the file names a rim and the lens has another
+        one or none; else empty.
 
     Raises:
         ValueError: ``[bad_input]`` when the bytes are not UTF-8 or the text is
@@ -1205,6 +1234,9 @@ def grade_result(
             fix="correct that in the criteria file, or pass a valid .json "
             "criteria file",
         ) from exc
+    asked = criteria.system.rim
+    if asked is None and rim is not None:
+        criteria = replace(criteria, system=replace(criteria.system, rim=rim))
     result = design_grade(lens, criteria, at_least, beams=beams)
     warnings = [
         f"unreliable_mtf: {row.criterion_id}: {row.unreliable}; the row "
@@ -1233,9 +1265,20 @@ def grade_result(
         and math.isfinite(design_verify.object_distance(lens))
     ):
         warnings.append(_PARAXIAL_FNO)
+    if asked is not None and asked != rim:
+        has = "none" if rim is None else json.dumps(rim.to_dict())
+        warnings.append(
+            f"rim_differs: the criteria file asks for a rim of "
+            f"{json.dumps(asked.to_dict())}, the lens has {has}, and the edges here "
+            "are judged with the file's. To put it on the lens: "
+            f'set_system(handle="{handle}", rim={json.dumps(asked.to_dict())}). '
+            "Tell the user."
+        )
+    rim = result.system.rim
     return json_safe(
         {
             "verdict": result.verdict,
+            **({} if rim is None else {"rim": rim.to_dict()}),
             "why": result.why,
             "approved": criteria.approved_by is not None,
             "criteria_sha256": hashlib.sha256(raw).hexdigest(),

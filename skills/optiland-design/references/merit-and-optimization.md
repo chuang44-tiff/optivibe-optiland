@@ -133,7 +133,7 @@ pass of the same stage often still lowers the merit by a few percent.
 - A bound on a variable is not a constraint on anything else. Edge and centre
   thickness need operands.
 - The `optimize` tool's edge floors use the size of the beam traced at the start of the
-  run; a floor the lens under the handle breaks is reported as `floor_violation`.
+  run, also on a lens with a mounting rim; a floor the lens under the handle breaks is reported as `floor_violation`.
 - After `lens.updater.scale_system(factor)` every length changes (a 0.5 mm gap on a
   100 mm lens is 0.03 mm on a 6 mm lens): rebuild bounds and floors from the scaled
   values, as the builder does.
@@ -141,8 +141,10 @@ pass of the same stage often still lowers the merit by a few percent.
 ## When a run with floors gets stuck
 
 In the `optimize` tool the floors you give with a default merit on a plain lens already run in
-two stages, light then firm, in one call (see its `stages` and `floors_light`); a second call
-from the lens kept can still gain. Without a default merit, and in a ramp, floors heavily
+two stages, light then firm, in one call (see its `stages` and `floors_light`), and a run that
+ends `converged` goes on once by itself while budget is left (see `second_pass`). A further call
+from the lens kept can still gain, and from a lens that ends a little short of your floors it
+brings them back. Without a default merit, and in a ramp, floors heavily
 outweigh the image terms (a zoom with a default merit weighs its given floors like the default
 ones; `min_edge_air` does not work on a zoom), and a form that still has to move a lot can stop,
 `converged`, far from the best lens that meets the same floors. Use this for a new form, after a
@@ -443,7 +445,9 @@ with paraxial aiming may not trace at full field.
 When runs with these fields take too long, optimize with the same heights as
 `paraxial_image_height`, which need no solving; that works for a zoom and a near object
 too. The real height then differs by the distortion, so before you grade put
-`real_image_height` back, run once more and verify. Each such `set_system` call needs
+`real_image_height` back, run once more and verify. That last run is needed: the beam grows with
+the switch, and edges and air gaps that stood on their floors fall under them. Each such
+`set_system` call needs
 `field_weights`, `wavelength_weights` and `vignetting` again: what is left out goes to
 its default.
 

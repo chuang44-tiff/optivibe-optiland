@@ -2679,8 +2679,8 @@ def test_a_hidden_view_is_not_asked_and_not_counted(redraws, pump):
 def test_shutdown_takes_the_listener_back(redraws, pump):
     """Mutations: connected twice; not disconnected at shutdown."""
     connector = redraws.connector
-    # two of ours: this one, and the configurations' panel
-    assert _jobs_listeners(connector) == redraws.before + 2
+    # three of ours: this one, the configurations' panel, and a failed opening
+    assert _jobs_listeners(connector) == redraws.before + 3
     redraws.end(redraws.two)
     assert redraws.two.asked == 1
     connector.calculation_jobs.finished.emit(_job_result(connector, redraws.two))

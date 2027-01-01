@@ -316,7 +316,13 @@ def test_two_stages_that_end_on_the_bound_stay_inside(session):
         default_merit={"kind": "spot"},
         maxiter=300,
     )
-    assert answer["verdict"] == "pass" and len(answer["stages"]) == 2
+    assert answer["verdict"] == "pass"
+    assert [(stage["pass"], stage["floors"]) for stage in answer["stages"]] == [
+        (1, "light"),
+        (1, "firm"),
+        (2, "light"),
+        (2, "firm"),
+    ]
     assert 42.3 <= _stored(session, handle, 6) < 42.3 + 1e-9
 
 

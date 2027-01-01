@@ -405,6 +405,7 @@ def _run_r2(session, handle, kind, **bounds):
     return result, result["readback"]["surfaces"][2]["radius"]
 
 
+@pytest.mark.usefixtures("first_pass_alone")
 def test_radius_cannot_cross_flat_but_reciprocal_radius_does(session):
     # A radius variable can only push a weak positive surface toward infinity:
     # it cannot pass through flat to the negative side, where the optimum is.

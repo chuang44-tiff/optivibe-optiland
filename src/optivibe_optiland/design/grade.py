@@ -159,6 +159,8 @@ def grade(
 ) -> GradeResult:
     """Grade a lens against a task's criteria.
 
+    With a mounting rim in ``criteria.system.rim`` the edges are judged there.
+
     The lens is not modified. If the system check does not pass, no metric is measured:
     every graded row is refused with the system's reason and the overall verdict is the
     system's.

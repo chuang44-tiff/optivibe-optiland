@@ -358,13 +358,13 @@ _SKILL = Path(__file__).parents[2] / "skills" / "optiland-design"
         (DesignSession.optimize, "(among them ``spot_rows``, see ``operands``"),
         (
             DesignSession.optimize,
-            "in order: ``zoom_run``; ``floor_heights_stale`` when the beam was not "
-            "traced at every position; ``spot_rows`` as for ``operands``",
+            "in order: an optional ``rim``; ``zoom_run``; ``floor_heights_stale`` when "
+            "the beam was not traced at every position; ``spot_rows`` as for ``operands``",
         ),
         (
             DesignSession.ramp_aperture,
-            "``spot_rows`` and ``floor_start`` of the starting lens first, also "
-            "when no step was accepted",
+            "an optional ``rim`` first, then ``spot_rows`` and ``floor_start`` of "
+            "the starting lens, also when no step was accepted",
         ),
         (
             _SKILL / "references" / "merit-and-optimization.md",

@@ -47,13 +47,22 @@ def shown(watch_window, pump_until):
 class Rig:
     """One zoom in the shown window, its panel and its sizes."""
 
-    def __init__(self, window, until, monkeypatch):
+    def __init__(self, window, until, monkeypatch, at_end):
         """Load the lens, draw it, and make the panel and the sizes."""
         self.window, self.until, self.monkeypatch = window, until, monkeypatch
         self.connector = window.connector
         self.jobs = self.connector.calculation_jobs
         self.view = window.panel_manager.viewer_panel.viewer2D
         self.job = self.view.layout_job
+        # Optiland gives its calculation process 30 s to start, which a slow
+        # machine can miss: the waiting drawings then fail, and nothing here
+        # asks again as the viewer does. ``drawn_up`` does, once, for a drawing
+        # that never ran; one that died running could be a crash in it.
+        self._ran: set = set()
+        self._never_started = self._asked_again = False
+        self.jobs.state_changed.connect(self._note_state)
+        self.jobs.finished.connect(self._note_end)
+        at_end(self._stop_listening)
         self.connector.load_optic_from_object(CookeTriplet())
         self.view.reset_view()
         self.drawn_up()
@@ -83,15 +92,35 @@ class Rig:
 
     # -- drawings ----------------------------------------------------------
 
+    def _note_state(self, request, state):
+        if state == "running":
+            self._ran.add(request.job_id)
+
+    def _note_end(self, result):
+        if result.request.target == self.job.target:  # the last ended counts
+            self._never_started = (
+                result.infrastructure_error and result.request.job_id not in self._ran
+            )
+
+    def _stop_listening(self):
+        self.jobs.state_changed.disconnect(self._note_state)
+        self.jobs.finished.disconnect(self._note_end)
+
     def drawn_up(self):
         """Wait until the view's drawing is up to date."""
-        assert self.until(
-            lambda: (
-                not self.jobs.has_target(self.job.target)
-                and self.job.label.text() == UP_TO_DATE
-            ),
-            TIMEOUT,
-        ), self.job.label.text()
+
+        def up_to_date():
+            if self.jobs.has_target(self.job.target):
+                return False
+            # from the waiting loop, never inside the signal of the ended job
+            if self._never_started and not self._asked_again:
+                self._asked_again = True
+                self.job.request()
+                return False
+            return self.job.label.text() == UP_TO_DATE
+
+        label = self.job.label
+        assert self.until(up_to_date, TIMEOUT), f"{label.text()} {label.toolTip()}"
 
     def converge(self):
         """Settle until the drawing has the sizes it should have."""
@@ -197,8 +226,8 @@ class Rig:
 
 
 @pytest.fixture
-def rig(shown, pump_until, monkeypatch):
-    made = Rig(shown, pump_until, monkeypatch)
+def rig(shown, pump_until, monkeypatch, request):
+    made = Rig(shown, pump_until, monkeypatch, request.addfinalizer)
     yield made
     monkeypatch.undo()
     made.sizes.detach()

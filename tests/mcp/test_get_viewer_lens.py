@@ -426,7 +426,7 @@ def test_a_cancel_after_the_reply_takes_nothing(make, token, monkeypatch, after)
     monkeypatch.setattr(
         session, "_store", lambda lens: stored.append(lens) or real_store(lens)
     )
-    last = session._watch_last
+    last = session._watch._kept_lens
     owner = session._watch if after == "request" else session
     _cancelled_after(monkeypatch, owner, after, token)
 
@@ -434,7 +434,7 @@ def test_a_cancel_after_the_reply_takes_nothing(make, token, monkeypatch, after)
 
     assert len(stored) == (0 if after == "request" else 1)
     assert list(session._lenses) == [handle]  # the new handle is dropped
-    assert session._watch_last == last
+    assert session._watch._kept_lens == last
     token.reset()
     session.status()
     _wait_call(fake.viewer, "status")

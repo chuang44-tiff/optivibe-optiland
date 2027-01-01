@@ -33,7 +33,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, distribution, version
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import optiland.backend as be
@@ -69,6 +69,7 @@ from optivibe_optiland import assess, glasses
 from optivibe_optiland._compat import did_you_mean, json_restore, json_safe
 from optivibe_optiland.design import links, numpy_backend, thermal, tolerance
 from optivibe_optiland.design import verify as design_verify
+from optivibe_optiland.design.criteria import RimRangeError, parse_rim
 from optivibe_optiland.design.fold import FOLD_FIX, fold_note
 from optivibe_optiland.design.glass_range import glass_range_warnings, holds
 from optivibe_optiland.design.layout import (
@@ -83,11 +84,13 @@ from optivibe_optiland.design.metrics import (
 )
 from optivibe_optiland.design.optimize import (
     _SAME_COLOR_UM,
+    CurvatureScaler,
     LateralColorBlock,
     OptimizeOutcome,
     _stop_frozen,
     merit_no_worse,
     optimize_and_verify,
+    scale_by_effect,
 )
 from optivibe_optiland.design.vignetting import vignetting_warnings
 from optivibe_optiland.design.zoom import (
@@ -164,6 +167,7 @@ _SYSTEM_KEYS = (
     "wavelength_weights",
     "vignetting",
     "ray_aiming",
+    "rim",
 )
 _STOP_ON_SURFACE_1_WARNING = (
     "design rule: never put the stop on surface 1 (the first surface after the "
@@ -310,6 +314,9 @@ _CAPPED_WEIGHT_FACTORS = {"spot": 1, "wavefront": 10}
 # Floors given with a default merit run in two stages: this share of the budget
 # with that weight, the rest with _FLOOR_WEIGHT_FACTOR times it.
 _LIGHT_SHARE = 0.7
+# A second pass may leave a caller's floor short by up to this share of it, when its
+# image is no worse; one more call brings the floor back.
+_MOST_SHORT = 0.10
 # The warnings of a run that are about its problem, not about the check of a lens.
 _RUN_NOTES = ("stop_frozen:", "index_variable_replaces_glass:")
 # A capped floor is this share of the lens's smallest value of its kind, not
@@ -763,14 +770,13 @@ def _require_aiming_alone(
     elif extras:
         message = f"the whole system is needed with {', '.join(extras)}."
     elif ray_aiming is None:
-        message = "set_system needs the whole system, or ray_aiming alone."
+        message = "set_system needs the whole system, or ray_aiming or rim alone."
     else:
         return
     raise refuse(
         Refusal.BAD_INPUT,
         message,
-        fix="give all six, or only handle and ray_aiming to change the ray aiming "
-        "alone",
+        fix="give all six, or only handle with ray_aiming, rim or both",
     )
 
 
@@ -2276,28 +2282,38 @@ def _renumbered(zoom: Zoom, new: Callable[[int], int]) -> Zoom:
     )
 
 
-def _scaled_object(
-    original: Optic, lens: Optic, by_height: bool
+def _scaled_with_lens(
+    original: Optic, lens: Optic, near: bool, by_height: bool
 ) -> tuple[dict[str, float], str]:
-    """Say what scale_lens changed outside the lens for a near object.
+    """Say what scale_lens changed outside the lens.
 
     Args:
         original: The lens before the scale.
         lens: The scaled lens.
+        near: Whether the object is at a finite distance, which is then scaled.
         by_height: Whether the fields are heights, which are then scaled too.
+            One of ``near`` and ``by_height`` is true.
 
     Returns:
         The keys to add to ``changed``, and the warning.
     """
-    before, after = (_scalar(o.surfaces.get_thickness(0)) for o in (original, lens))
-    changed = {"object_distance_mm_before": before, "object_distance_mm": after}
-    if not by_height:
-        return changed, (
-            "object_scaled: the object distance was scaled too: "
-            f"{before:.6g} -> {after:.6g} mm. Set the brief's own distance."
-        )
+    changed: dict[str, float] = {}
+    if near:
+        before, after = (_scalar(o.surfaces.get_thickness(0)) for o in (original, lens))
+        changed = {"object_distance_mm_before": before, "object_distance_mm": after}
+        if not by_height:
+            return changed, (
+                "object_scaled: the object distance was scaled too: "
+                f"{before:.6g} -> {after:.6g} mm. Set the brief's own distance."
+            )
     low, high = (_scalar(o.fields.max_field) for o in (original, lens))
     changed.update(field_max_mm_before=low, field_max_mm=high)
+    if not near:
+        return changed, (
+            "field_scaled: the field heights were scaled too: largest field "
+            f"{low:.6g} -> {high:.6g} mm. If {low:.6g} mm is the brief's, set the "
+            "fields and the aperture again with set_system before you optimize."
+        )
     return changed, (
         "object_scaled: the object distance and the field heights were scaled too: "
         f"{before:.6g} -> {after:.6g} mm, largest field {low:.6g} -> {high:.6g} mm. "
@@ -2339,27 +2355,99 @@ def _zoom_rows(lens: Optic, zoom: Zoom) -> list[dict[str, Any]]:
         ]
 
 
-class _ZoomDocument:
+# the mounting rim of the lens in a .json file of ours, there only with one
+_RIM_KEY = "optivibe_rim"
+
+
+def _rim_value(raw: Any, where: str) -> design_verify.Rim | None:
+    """``parse_rim`` with the refusal codes of the tools."""
+    try:
+        return parse_rim(raw, where)
+    except RimRangeError as exc:
+        raise refuse(Refusal.OUT_OF_RANGE, f"{exc}.") from exc
+    except ValueError as exc:
+        raise refuse(
+            Refusal.BAD_INPUT,
+            f"{exc}.",
+            fix='give {"margin_mm": ..., "ratio": ...}, one or both',
+        ) from exc
+
+
+def _new_rim(
+    raw: Any, held: design_verify.Rim | None, where: str
+) -> design_verify.Rim | None:
+    """The rim a lens has after a call that gave ``raw``; "none" takes it off."""
+    if raw is None:
+        return held
+    return None if raw == "none" else _rim_value(raw, where)
+
+
+def _refuse_rim_on_mirrors(lens: Optic) -> None:
+    """Refuse a rim for a lens with a mirror."""
+    if design_verify._reflective(lens):
+        raise refuse(
+            Refusal.UNSUPPORTED_SYSTEM,
+            "a rim is for lenses without mirrors; take the rim off.",
+            fix='leave rim out, or give "none"',
+        )
+
+
+def _file_rim(file: Path) -> design_verify.Rim | None:
+    """The rim a ``.json`` lens file holds, refused when it is broken.
+
+    A file that cannot be read as JSON gives None: the loader then says what is
+    wrong with it.
+    """
+    try:
+        data = json.loads(file.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return _rim_value(data.get(_RIM_KEY), _RIM_KEY)
+
+
+def _tell_rim(result: dict[str, Any], rim: design_verify.Rim | None) -> None:
+    """Put ``rim`` into an answer about a lens that has one."""
+    if rim is not None:
+        result["rim"] = rim.to_dict()
+
+
+def _with_rim(data: dict[str, Any], rim: design_verify.Rim | None) -> dict[str, Any]:
+    """The data of a lens file, with the rim of the lens when it has one."""
+    return data if rim is None else {**data, _RIM_KEY: rim.to_dict()}
+
+
+def _written(lens: Optic, rim: design_verify.Rim | None) -> Any:
+    """What Optiland's JSON writer is given for a lens and its rim."""
+    return lens if rim is None else _Document(_with_rim(lens.to_dict(), rim))
+
+
+class _Document:
     """What Optiland's JSON writer takes: an object with a ``to_dict``."""
 
     def __init__(self, data: dict[str, Any]) -> None:
         self._data = data
 
     def to_dict(self) -> dict[str, Any]:
-        """Return the data of the zoom file."""
+        """Return the data of the file."""
         return self._data
 
 
-def _zoom_document(lens: Optic, zoom: Zoom) -> _ZoomDocument:
+def _zoom_document(
+    lens: Optic, zoom: Zoom, rim: design_verify.Rim | None = None
+) -> _Document:
     """Build the file of a zoom: the position lenses, without links.
 
     Args:
         lens: The lens of position 0. It is not changed.
         zoom: The table of the other positions.
+        rim: The lens's mounting rim, else None.
 
     Returns:
         MultiConfiguration's dictionary of the position lenses, plus the key
-        ``optivibe_zoom`` with the names and the moving surfaces.
+        ``optivibe_zoom`` with the names and the moving surfaces, and
+        ``optivibe_rim`` when the lens has a rim.
 
     Raises:
         ValueError: The refusal of a position that cannot be built.
@@ -2374,7 +2462,7 @@ def _zoom_document(lens: Optic, zoom: Zoom) -> _ZoomDocument:
         "names": list(zoom.names),
         "surfaces": list(zoom.surfaces),
     }
-    return _ZoomDocument(data)
+    return _Document(_with_rim(data, rim))
 
 
 def _check_written_zoom(path: str, lens: Optic, zoom: Zoom) -> None:
@@ -2410,6 +2498,119 @@ def _check_written_zoom(path: str, lens: Optic, zoom: Zoom) -> None:
         raise
     except Exception as exc:
         raise ZoomFileError(str(exc) or type(exc).__name__) from exc
+
+
+class _ZmxPlacesError(Exception):
+    """A .zmx file does not, or may not, hold the surfaces where the lens has them.
+
+    Args:
+        message: What differs, or why the two could not be compared.
+        fix: What to do instead.
+    """
+
+    def __init__(self, message: str, fix: str) -> None:
+        super().__init__(message)
+        self.fix = fix
+
+
+def _check_written_zemax(path: str, lens: Optic) -> None:
+    """Read a written .zmx back and compare where its surfaces stand.
+
+    A straight lens with finite places is not read back.
+
+    Args:
+        path: The file just written.
+        lens: The session's lens. It is not changed.
+
+    Raises:
+        _ZmxPlacesError: When a surface of the file stands elsewhere or is turned
+            another way, or when the two cannot be compared.
+    """
+    surfaces = lens.surfaces.surfaces
+    straight = True
+    for k, surface in enumerate(surfaces):
+        cs = surface.geometry.cs
+        z = _scalar(cs.z)
+        straight &= (
+            cs.reference_cs is None
+            and all(_scalar(v) == 0 for v in (cs.x, cs.y, cs.rx, cs.ry, cs.rz))
+            and (math.isfinite(z) or (k == 0 and z == -math.inf))
+        )
+    if straight:
+        return
+
+    def unchecked(reason: str, fix: str | None = None) -> _ZmxPlacesError:
+        return _ZmxPlacesError(
+            f"a .zmx file of this lens could not be checked ({reason}), and "
+            "Optiland's Zemax writer can misplace surfaces of a lens with tilted, "
+            "folded or decentered surfaces",
+            fix
+            or "save as .json, and tell the user that a .zmx of this lens could "
+            "not be confirmed",
+        )
+
+    def at(place: np.ndarray) -> str:
+        x, y, z = (
+            f"{round(v, 9) + 0.0:.8g}".replace("-inf", "-infinity") for v in place
+        )
+        return f"x = {x}, y = {y}, z = {z}"
+
+    def frames(which: str, optic: Optic) -> list[tuple[np.ndarray, np.ndarray]]:
+        found = []
+        for k, surface in enumerate(optic.surfaces.surfaces):
+            cs = surface.geometry.cs
+            place = np.array([_scalar(v) for v in cs.position_in_gcs])
+            axes = be.to_numpy(cs.get_effective_transform()[1])
+            axes = np.asarray(axes, float).reshape(3, 3)
+            finite = np.isfinite(place)
+            finite[2] |= k == 0 and place[2] == -math.inf
+            if not (finite.all() and np.isfinite(axes).all()):
+                raise unchecked(
+                    f"surface {k} of the {which} has a place or tilt that is "
+                    "not a finite number",
+                    "give that surface finite numbers, then save again"
+                    if which == "lens"
+                    else None,
+                )
+            found.append((place, axes))
+        # z from surface 1: the reader may put z = 0 elsewhere
+        origin = np.array([0.0, 0.0, found[1][0][2]])
+        return [(place - origin, axes) for place, axes in found]
+
+    try:
+        count = len(surfaces)
+        if count < 2:
+            raise unchecked("it has fewer than 2 surfaces")
+        # before the reading: a reader that fails must not hide a bad lens
+        mine = frames("lens", lens)
+        # what the reader warns is about reading, not about the file
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            back = fileio.load_zemax_file(path)
+        found = len(back.surfaces.surfaces)
+        if found != count:
+            raise unchecked(f"it reads back with {found} surfaces, not {count}")
+        theirs = frames("file", back)
+        for k in [*range(1, count), 0]:
+            (want, axes), (got, turned) = mine[k], theirs[k]
+            near = 1e-6 * max(1.0, *np.abs(want[np.isfinite(want)]))
+            if not np.isclose(got, want, rtol=0.0, atol=near).all():
+                what = f"stand at {at(got)} mm (z from surface 1), not at {at(want)}"
+            elif np.abs(turned - axes).max() > 1e-6:
+                what = "be turned another way"
+            else:
+                continue
+            raise _ZmxPlacesError(
+                "a .zmx file of this lens would hold another lens: surface "
+                f"{k} would {what}: Optiland's Zemax writer misplaces surfaces of "
+                "a lens with tilts or folds",
+                "save as .json, and tell the user that Optiland cannot write this "
+                "lens correctly as .zmx",
+            )
+    except _ZmxPlacesError:
+        raise
+    except Exception as exc:
+        raise unchecked((str(exc) or type(exc).__name__)[:150]) from exc
 
 
 def _json_without_links(file: Path) -> tuple[Optic, list[str]] | None:
@@ -2649,6 +2850,7 @@ def _table_zoom(
     if type(active) is not int or not 0 <= active < len(table.names):
         raise _NotTaken("it cannot be read")
     lens = load_optiland_file(str(file))
+    links.gaps_from_positions(lens)
     if table.surfaces[-1] > len(lens.surfaces) - 2:
         raise _NotTaken("every surface must lie between object and image")
     rows = [dict(zip(table.surfaces, row, strict=True)) for row in table.gaps]
@@ -3488,6 +3690,7 @@ def _run_file(
     maxiter: int,
     notes: list[str],
     zoom: Zoom | None = None,
+    rim: design_verify.Rim | None = None,
 ) -> bytes:
     """Return the file of a kept run: the lens, the window's setup and the record.
 
@@ -3501,6 +3704,7 @@ def _run_file(
         notes: What of the call the panel does not show, the operands aside.
         zoom: The table of a zoom, or None for a plain lens. A zoom gets the
             window's table of positions and no optimizer setup.
+        rim: The lens's mounting rim, written as ``optivibe_rim``, else None.
 
     Returns:
         The file as UTF-8 bytes: the lens as Optiland's writer puts it, with
@@ -3553,7 +3757,7 @@ def _run_file(
     json.dumps(added, allow_nan=False)  # ours are strict JSON
     # Optiland's writer for the lens: its infinities are JSON's Infinity (written
     # as texts, its loader keeps them texts), and a text such as "NaN" stays one.
-    document = {**lens.to_dict(), **added}
+    document = _with_rim({**lens.to_dict(), **added}, rim)
     return json.dumps(document, cls=OptilandEncoder).encode("utf-8")
 
 
@@ -3942,6 +4146,34 @@ class _FloorRows:
     at: str = ""
 
 
+def _gap_name(gap: int, at: str = "") -> str:
+    """A gap as the floor warnings and ``why`` name it."""
+    return f"gap after surface {gap}{at}"
+
+
+class _Short(NamedTuple):
+    """A floor row, some variable can move, that is under its floor.
+
+    Attributes:
+        share: The share of the floor by which the value is under it, or
+            infinity when the row cannot be judged.
+        surface: The surface number of the gap, or None when no row was judged.
+        gap: The value in mm, signed: positive on the side the floor asks for,
+            also of a mirrored gap; None when it cannot be judged.
+        floor: The floor in mm, a magnitude, or None likewise.
+    """
+
+    share: float
+    surface: int | None
+    gap: float | None
+    floor: float | None
+
+
+def _worst(shorts: list[_Short]) -> _Short | None:
+    """The row with the largest shortfall, or None when none is short."""
+    return max(shorts, key=lambda short: short.share, default=None)
+
+
 def _floor_violation_note(
     operand: Any,
     gap: int,
@@ -3986,7 +4218,7 @@ def _floor_violation_note(
     if not below or not math.isfinite(value):
         return None
     return (
-        f"floor_violation: the gap after surface {gap}{at} is {value:.4g} mm{where}, "
+        f"floor_violation: the {_gap_name(gap, at)} is {value:.4g} mm{where}, "
         f"under its {kind} floor {floor:.4g} mm{ending}"
     )
 
@@ -4264,7 +4496,7 @@ def _edge_at_traced_size(
 
 def _floor_result_warnings(
     groups: list[_FloorRows],
-    shortfalls: list[float] | None = None,
+    shortfalls: list[_Short] | None = None,
     restored: bool = False,
 ) -> list[str]:
     """Judge every floor row, kept or dropped, on the lens a run left.
@@ -4279,9 +4511,8 @@ def _floor_result_warnings(
         groups: The floor rows, on the lenses of the kept result or of the
             restored copy, their semi-apertures set for the judgement when edge
             floors apply.
-        shortfalls: When given, gets one number for every warning of a row some
-            variable can move: the share of its floor by which the value is
-            under it, or infinity when the row cannot be judged.
+        shortfalls: When given, gets a ``_Short`` for every warning of a row
+            some variable can move.
         restored: Whether the lens judged is the one from before the call; a
             row some variable can move then ends with "this is the lens from
             before the call".
@@ -4330,7 +4561,7 @@ def _floor_result_warnings(
                         "edge floor: it has no finite value, so it was not judged"
                     )
                     if free and shortfalls is not None:
-                        shortfalls.append(math.inf)
+                        shortfalls.append(_Short(math.inf, gap, None, None))
                     continue
             rel_tol = _FREE_FLOOR_REL_TOL if free else 0.0
             if dummy:
@@ -4359,14 +4590,15 @@ def _floor_result_warnings(
                     floor, depth = float(operand.min_val), read
                 else:  # a mirrored row, against a negative value
                     floor, depth = -float(operand.max_val), -read
-                shortfalls.append((floor - depth) / abs(floor))
+                share = (floor - depth) / abs(floor)
+                shortfalls.append(_Short(share, gap, depth + 0.0, floor))
         except Exception as exc:
             note = (
                 f"floor_check_failed: the gap after surface {gap}{group.at}, "
                 f"{kind} floor: {type(exc).__name__}: {exc}"
             )
             if free and shortfalls is not None:
-                shortfalls.append(math.inf)
+                shortfalls.append(_Short(math.inf, gap, None, None))
         if note is not None:
             notes.append(note)
     return notes
@@ -4702,18 +4934,64 @@ def _float_coefficients(lens: Optic) -> None:
             geometry.coefficients = [_scalar(c) for c in geometry.coefficients]
 
 
+def _one_side(
+    radius: float, low: float | None, high: float | None
+) -> tuple[bool, float | None, float | None]:
+    """Cut the bounds of a radius variable to one side of 0.
+
+    Args:
+        radius: The radius of the surface now, in mm.
+        low: The caller's min in mm, or None.
+        high: The caller's max in mm, or None.
+
+    Returns:
+        ``(negative, low, high)``: the side the radius is kept on and the bounds
+        with a bound on the other side of 0 made 0. Without bounds the radius is
+        open on both sides and ``negative`` is False.
+    """
+    if low is None and high is None:
+        return False, None, None
+    if low is not None and low >= 0:
+        negative = False
+    elif high is not None and high <= 0:
+        negative = True
+    else:
+        negative = radius < 0
+    if negative:
+        return negative, low, None if high is None else min(high, 0.0)
+    return negative, None if low is None else max(low, 0.0), high
+
+
 def _add_variable(
-    problem: OptimizationProblem, lens: Optic, row: dict[str, Any]
+    problem: OptimizationProblem,
+    lens: Optic,
+    row: dict[str, Any],
+    curvature: bool = False,
 ) -> None:
-    """Add one row of ``_opt_variables`` to the problem as a variable of ``lens``."""
+    """Add one row of ``_opt_variables`` to the problem as a variable of ``lens``.
+
+    Args:
+        problem: The problem.
+        lens: The lens of the variable.
+        row: One row of ``_opt_variables``.
+        curvature: Whether a radius variable is optimized as its curvature, with
+            its bounds cut to one side of 0; a radius of 0 stays Optiland's plain
+            variable, and so does every other type.
+    """
     extra: dict[str, Any] = {"surface_number": row["surface"]}
     if row["coeff"] is not None:
         extra["coeff_number"] = row["coeff"]
-    if row["min"] is not None:
-        extra["min_val"] = row["min"]
-    if row["max"] is not None:
-        extra["max_val"] = row["max"]
+    low, high = row["min"], row["max"]
     try:
+        if curvature and row["type"] == "radius":
+            radius = _scalar(lens.surfaces[row["surface"]].geometry.radius)
+            if radius != 0:
+                negative, low, high = _one_side(radius, low, high)
+                extra["scaler"] = CurvatureScaler(negative)
+        if low is not None:
+            extra["min_val"] = low
+        if high is not None:
+            extra["max_val"] = high
         problem.add_variable(lens, row["type"], **extra)
     except Exception as exc:
         raise refuse(
@@ -4910,7 +5188,9 @@ def _starts_outside_bounds(problem: OptimizationProblem) -> bool:
     return False
 
 
-def _no_step_warnings(outcome: OptimizeOutcome, moved: bool) -> list[str]:
+def _no_step_warnings(
+    outcome: OptimizeOutcome, moved: bool, lost_steps: bool = False
+) -> list[str]:
     """Return the ``no_step`` text of a passing run with no step, else nothing.
 
     A run that STOP ended has ``run_stopped`` instead.
@@ -4918,11 +5198,12 @@ def _no_step_warnings(outcome: OptimizeOutcome, moved: bool) -> list[str]:
     Args:
         outcome: The outcome of one optimize run outside a ramp.
         moved: Whether a variable started outside its bounds.
+        lost_steps: ``_Pass.lost_steps``: the call did accept steps.
 
     Returns:
         One warning, or none.
     """
-    if not _made_no_step(outcome):
+    if lost_steps or not _made_no_step(outcome):
         return []
     lens = (
         "Only variables that started outside their bounds were moved to the bound."
@@ -4952,15 +5233,25 @@ def _changed_the_lens(outcome: OptimizeOutcome, moved: bool) -> bool:
     return outcome.iterations is not None
 
 
-def _clear_flat_conics(lens: Optic, rows: list[dict[str, Any]]) -> None:
-    """Set the conic to 0 where a ``reciprocal_radius`` variable ended flat.
+def _clear_flat_conics(
+    lens: Optic, rows: list[dict[str, Any]], curvature: bool = False
+) -> None:
+    """Set the conic to 0 where a variable of a curvature ended flat.
 
-    A curvature that ended at 0 is a flat surface, where a conic has no effect,
-    so the verdict stands.
+    Those are ``reciprocal_radius``, and ``radius`` when ``curvature``. A
+    curvature that ended at 0 is a flat surface, where a conic has no effect, so
+    the verdict stands.
+
+    Args:
+        lens: The lens of the run.
+        rows: The variables, as ``_opt_variables`` returned them.
+        curvature: Whether the radius variables were curvatures too (see
+            ``_add_variable``).
     """
+    kinds = ("reciprocal_radius", "radius") if curvature else ("reciprocal_radius",)
     with _fail_as("the flat surfaces could not be cleared of a conic"):
         for row in rows:
-            if row["type"] != "reciprocal_radius":
+            if row["type"] not in kinds:
                 continue
             geometry = lens.surfaces[row["surface"]].geometry
             if hasattr(geometry, "k") and math.isinf(_scalar(geometry.radius)):
@@ -5143,6 +5434,97 @@ def _merit_now(
 _STOP_FILLED = "with the real stop filled, some rays do not get through this lens"
 
 
+_VERIFIES = "the lens verifies"
+_SHAPE_HEADS = ("edge_rim:", "stop_in_glass:")
+
+
+def _of_shape(text: str, names: Sequence[str]) -> bool:
+    """Whether a warning is one on the shape; on a zoom behind one of ``names``."""
+    heads = _SHAPE_HEADS
+    if names:
+        heads = tuple(f"{name}: {head}" for name in names for head in heads)
+    return text.startswith(heads)
+
+
+def _rim_unchecked(reason: str) -> str:
+    """The ``rim`` warning of a kept lens that could not be checked at the rim."""
+    return (
+        "rim: the lens could not be checked at its mounting rim: "
+        f"{reason.rstrip('.')}. Run verify_lens. Tell the user."
+    )
+
+
+def _floors_to_send(floors: dict[str, float] | None, grows: str) -> str:
+    """The ``floors`` that stood, as ``optimize`` takes them, X for ``grows``."""
+    shown = {key: f"{value:.4g}" for key, value in (floors or {}).items()}
+    shown[grows] = "X"
+    pairs = ", ".join(f'"{key}": {value}' for key, value in shown.items())
+    return f"floors={{{pairs}}}"
+
+
+def _rim_note(
+    report: dict[str, Any], floors: dict[str, float] | None = None
+) -> tuple[str | None, bool]:
+    """The ``rim`` warning of a kept lens, from what ``verify_lens`` says of it.
+
+    Args:
+        report: The answer of ``verify_lens``, plain or of a zoom.
+        floors: The floors of the run that was kept, or None without.
+
+    Returns:
+        The warning, or None when the lens passes, and whether the lens fails.
+        The warning gives the first failing check, on a zoom with its position's
+        name, and the next step by its kind. A lens that is refused is not shown
+        to fail: its warning says that it could not be checked, with the words of
+        the first check that was not evaluated.
+    """
+    verdict = report["verdict"]
+    if verdict == "pass":
+        return None, False
+    parts = report.get("positions", [report])
+    part = next(p for p in parts if p["verdict"] == verdict)
+    where = f"{part['name']}: " if "positions" in report else ""
+    status = "fail" if verdict == "fail" else "not_evaluated"
+    check = next(c for c in part["checks"] if c["status"] == status)
+    name, why = check["name"], check["why"]
+    if verdict != "fail":
+        return _rim_unchecked(where + why), False
+    # a face that cannot be made has the name of an edge, but not these words
+    edge = " <= 0 " in why
+    floor = None
+    if edge and name.startswith("edge_thickness_air_s"):
+        floor = "min_edge_air"
+    elif edge and name.startswith("edge_thickness_s"):
+        floor = "min_edge_glass"
+    step = "Run verify_lens after a change."
+    if floor == "min_edge_air" and where:
+        step = (
+            "A zoom takes no min_edge_air yet: make that gap larger (set_zoom for "
+            "a gap that moves, else set_surface), or run optimize again with "
+            f"{_floors_to_send(floors, 'min_center_air')}, X larger than the air "
+            "on axis now and than the min_center_air that stood, with the gap as a "
+            "variable; then verify_lens."
+        )
+    elif floor is not None:
+        step = (
+            f"Run optimize again with {_floors_to_send(floors, floor)}, then "
+            "verify_lens. Floors hold edges at the beam, where this edge is larger "
+            "than at the rim: take X larger than it is there, and larger again if "
+            "this warning comes back."
+        )
+    return (
+        "rim: the lens is sound at the beam, not at its mounting rim: "
+        f"{where}{why}. {step} Tell the user.",
+        True,
+    )
+
+
+def _say_at_beam(entry: dict[str, Any]) -> None:
+    """Make ``why`` of an answer say that the lens verifies at the beam only."""
+    at_beam = f"{_VERIFIES} at the beam, not at the rim"
+    entry["why"] = entry["why"].replace(_VERIFIES, at_beam, 1)
+
+
 def _optimize_answer(
     handle: str,
     outcome: OptimizeOutcome,
@@ -5150,11 +5532,13 @@ def _optimize_answer(
     warns: list[str],
     readback: dict[str, Any],
     aiming: str,
+    lost_steps: bool = False,
 ) -> dict[str, Any]:
     """Return the answer of a real run of ``optimize``.
 
     ``aiming`` is the ray aiming mode of the lens: with real aiming, ``why`` of
-    a run thrown away for rays that do not get through says so.
+    a run thrown away for rays that do not get through says so. ``lost_steps``
+    is ``_Pass.lost_steps``: the call did accept steps.
     """
     why = outcome.why
     lost = {"trace_error", "trace_nonfinite"}
@@ -5171,7 +5555,9 @@ def _optimize_answer(
     return {
         "handle": handle,
         "verdict": outcome.verdict,
-        "why": f"no step was accepted; {why}" if _made_no_step(outcome) else why,
+        "why": f"no step was accepted; {why}"
+        if _made_no_step(outcome) and not lost_steps
+        else why,
         "merit_before": merit_before,
         "merit_after": merit_after,
         "quality_before": _maybe_finite(outcome.quality_before),
@@ -5554,8 +5940,8 @@ class _OptimizeBuild:
         color_rows: ``(Hx, Hy, wavelength, axis, weight)`` of each lateral
             color row of the problem.
         left_out: The ``floor_left_out`` warning, or None.
-        start_floors: With ``judge_start``, the floor warnings of the start and
-            its largest shortfall (see ``_floor_result_warnings``).
+        start_floors: With ``judge_start``, the floor warnings of the start, its
+            largest shortfall and the row that has it (see ``_judge_floors``).
     """
 
     lens: Optic
@@ -5570,12 +5956,12 @@ class _OptimizeBuild:
     start_heights: list[Any]
     color_rows: list[tuple[float, float, float, str, float]]
     left_out: str | None
-    start_floors: tuple[list[str], float] | None
+    start_floors: tuple[list[str], float, _Short | None] | None
 
 
 def _judge_floors(
     build: _OptimizeBuild, outcome: OptimizeOutcome
-) -> tuple[list[str], float]:
+) -> tuple[list[str], float, _Short | None]:
     """Judge the floors on the lens a stage kept; it never raises.
 
     Args:
@@ -5584,10 +5970,11 @@ def _judge_floors(
         outcome: The outcome of the stage, a pass.
 
     Returns:
-        The floor warnings and the largest shortfall, 0 when no row a variable
-        can move is reported and infinity when one cannot be judged.
+        The floor warnings, the largest shortfall, 0 when no row a variable can
+        move is reported and infinity when one cannot be judged, and the row that
+        has it, or None.
     """
-    shortfalls: list[float] = []
+    shortfalls: list[_Short] = []
     try:
         if build.edge_floors:
             sizes = outcome.sizes or {}
@@ -5597,8 +5984,11 @@ def _judge_floors(
         notes = _floor_result_warnings(build.groups, shortfalls)
     except Exception as exc:  # noqa: BLE001 - no finished lens is lost here
         why = f"{type(exc).__name__}: {exc}"
-        return [f"floor_check_failed: the floors were not judged: {why}"], math.inf
-    return notes, max(shortfalls, default=0.0)
+        unjudged = _Short(math.inf, None, None, None)
+        text = f"floor_check_failed: the floors were not judged: {why}"
+        return [text], unjudged.share, unjudged
+    worst = _worst(shortfalls)
+    return notes, 0.0 if worst is None else worst.share, worst
 
 
 def _stands(
@@ -5627,6 +6017,22 @@ def _stands(
     return None
 
 
+def _floor_words(how: str | None, short: float) -> str:
+    """The words that begin ``why`` of a lens that stands by its floors alone.
+
+    Args:
+        how: What ``_stands`` says of the lens that stands, against the start.
+        short: Its largest floor shortfall.
+
+    Returns:
+        The words with their comma, or nothing when its image lets it stand.
+    """
+    if how != "floors":
+        return ""
+    word = "less broken" if short > 0 else "repaired"
+    return f"the floors are {word}, "
+
+
 def _quality_text(value: float | None) -> str:
     """An image merit as ``why`` writes it."""
     value = _maybe_finite(value)
@@ -5639,26 +6045,61 @@ def _firm_budget(
     evaluations: int | None,
     seconds: float | None,
     variables: int,
+    needed: int | None = None,
 ) -> tuple[int, float] | None:
     """What the budget leaves for the firm stage, or None when too little.
 
     Args:
-        maxiter: The evaluations of the whole call.
-        max_seconds: The optimizer's seconds of the whole call.
+        maxiter: The evaluations of the pass.
+        max_seconds: The optimizer's seconds of the pass.
         evaluations: The evaluations the light stage used, or None when unknown.
         seconds: Its seconds, or None when unknown; an unknown use counts as the
             stage's whole share.
         variables: The number of variables; a run needs that many evaluations
             and two more for one step.
+        needed: The evaluations the firm stage needs instead, as before its
+            variables are measured.
     """
+    if needed is None:
+        needed = variables + 2
     if evaluations is None:
         evaluations = max(1, int(_LIGHT_SHARE * maxiter))
     if seconds is None:
         seconds = _LIGHT_SHARE * max_seconds
     evaluations, seconds = maxiter - evaluations, max_seconds - seconds
-    if seconds < _MAX_SECONDS_RANGE[0] or evaluations < variables + 2:
+    if seconds < _MAX_SECONDS_RANGE[0] or evaluations < needed:
         return None
     return evaluations, seconds
+
+
+def _too_few_left(result: Any, left: int, needed: int) -> bool:
+    """Whether the end of a run already says that too few evaluations are left.
+
+    Args:
+        result: What the optimizer returned.
+        left: The evaluations that were left before the run.
+        needed: The evaluations the next run needs.
+    """
+    used = getattr(result, "n_evals", None)
+    if not isinstance(used, numbers.Integral) or isinstance(used, bool):
+        return False
+    return left - used < needed
+
+
+def _ends_the_call(result: Any, left: int, needed: int) -> bool:
+    """Whether it is certain at the end of a run that no second pass follows.
+
+    Args:
+        result: What the optimizer returned; only a status 1 to 4 is a run that
+            converged.
+        left: The evaluations that were left before the run.
+        needed: The evaluations a second pass needs.
+    """
+    status = getattr(result, "status", None)
+    counted = isinstance(status, numbers.Integral) and not isinstance(status, bool)
+    if counted and not 1 <= status <= 4:
+        return True
+    return _too_few_left(result, left, needed)
 
 
 def _stage_entry(floors: str, outcome: OptimizeOutcome) -> dict[str, Any]:
@@ -5685,6 +6126,10 @@ class _Staged:
             the floor warnings of ``lens`` (else of the start lens), and
             ``floors_light``.
         stages: The answer's ``stages``.
+        worst: The worst floor of ``lens`` (else of the start lens), or None
+            when nothing is short.
+        left_out: The ``floor_left_out`` warning of the build ``lens`` (else the
+            start lens) came from, or None.
     """
 
     outcome: OptimizeOutcome
@@ -5692,6 +6137,42 @@ class _Staged:
     moved: bool
     warnings: list[str]
     stages: list[dict[str, Any]]
+    worst: _Short | None
+    left_out: str | None = None
+
+
+@dataclass(frozen=True)
+class _Pass:
+    """What one pass of ``optimize`` came to, its lens judged.
+
+    Attributes:
+        build: The build of the pass; it carries the notes of the start, the
+            floors and the color rows.
+        outcome: The outcome of the pass.
+        lens: The lens of the pass once its floors are judged: the one to store
+            on a pass verdict.
+        moved: After two stages, whether a run that led to ``lens`` moved a
+            variable onto its bounds; after one run, whether it started outside
+            them, kept or not.
+        warnings: The floor warnings of the pass.
+        stages: The answer's ``stages``, or None for a pass of one run.
+        worst: The worst floor of the lens that was judged, or None when nothing
+            is short or there are no floors.
+        lost_steps: Whether a second pass, joined into this one, accepted steps
+            that did not lead to ``lens``.
+        left_out: The ``floor_left_out`` warning of the build ``lens`` came from,
+            or None.
+    """
+
+    build: _OptimizeBuild
+    outcome: OptimizeOutcome
+    lens: Optic
+    moved: bool
+    warnings: list[str]
+    stages: list[dict[str, Any]] | None
+    worst: _Short | None = None
+    lost_steps: bool = False
+    left_out: str | None = None
 
 
 def _choose(
@@ -5702,7 +6183,7 @@ def _choose(
     left_out: str | None,
     moved: tuple[bool, bool],
     stopped: bool,
-    judged: dict[str, tuple[list[str], float]],
+    judged: dict[str, tuple[list[str], float, _Short | None]],
 ) -> _Staged:
     """Choose the lens that stands after the stages, and say what happened.
 
@@ -5719,7 +6200,7 @@ def _choose(
     runs = [("light", first, light, moved[0])]
     if firm is not None:
         runs.append(("firm", second, firm, moved[1]))
-    start_notes, start_short = first.start_floors
+    start_notes, start_short, start_worst = first.start_floors
     start = (_maybe_finite(light.quality_before), start_short)
     # the lenses of the stages that changed theirs, the firm one first
     candidates = [run for run in reversed(runs) if _changed_the_lens(run[2], run[3])]
@@ -5757,9 +6238,8 @@ def _choose(
         why, notes = last.why, last.warnings
     if verdict == "pass":
         floors = ""
-        if how == "floors":
-            word = "less broken" if judged[chosen[0]][1] > 0 else "repaired"
-            floors = f"the floors are {word}, "
+        if how is not None:
+            floors = _floor_words(how, judged[chosen[0]][1])
         why = (
             f"{floors}quality {_quality_text(before)} -> "
             f"{_quality_text(after)}; the lens verifies"
@@ -5793,7 +6273,9 @@ def _choose(
         and firm.stop_reason == "converged"
     )
     said: list[str] = []
+    of_lens = first  # the build whose notes are said
     if taken == "firm" or (taken == "light" and converged_still):
+        of_lens = second
         said = list(second.stale)
         if second.left_out is not None:
             said.append(second.left_out)
@@ -5825,6 +6307,452 @@ def _choose(
         moved=chosen is not None and any(run[3] for run in led),
         warnings=said,
         stages=[_stage_entry(name, outcome) for name, _, outcome, _ in runs],
+        worst=start_worst if taken is None else judged[taken][2],
+        left_out=of_lens.left_out,
+    )
+
+
+def _judge_pass(
+    original: Optic,
+    build: _OptimizeBuild,
+    outcome: OptimizeOutcome,
+    made: _Staged | None,
+    rows: list[dict[str, Any]],
+    moved: bool,
+    curvature: bool = False,
+) -> _Pass:
+    """Judge the lens of one pass, after its run.
+
+    Args:
+        original: The lens under the handle; it is not changed.
+        build: The build of the pass.
+        outcome: The outcome of its run.
+        made: What its two stages came to, or None for one run.
+        rows: The variables, as ``_opt_variables`` returned them.
+        moved: Whether the run started outside its bounds; not read after two
+            stages, which say it themselves.
+        curvature: Whether the radius variables were curvatures.
+
+    Returns:
+        The pass, with the lens, the floor warnings and the worst floor.
+    """
+    applied, groups = build.applied, build.groups
+    floor_warnings, edge_floors = build.floor_warnings, build.edge_floors
+    start_heights = build.start_heights
+    total = len(build.lens.surfaces)
+    lens = build.lens
+    if made is not None:
+        moved = made.moved
+        lens = original if made.lens is None else made.lens
+    if outcome.verdict == "pass" and lens is not original:
+        _clear_flat_conics(lens, rows, curvature)
+    worst = None
+    if made is not None:
+        worst = made.worst
+        floor_warnings = made.warnings
+        if edge_floors and made.lens is not None:
+            _store_heights(lens)
+    elif applied is not None:
+        if outcome.restore_incomplete:
+            # the copy is not the lens under the handle
+            worst = _Short(math.inf, None, None, None)
+            floor_warnings = [
+                *floor_warnings,
+                "floor_check_failed: the floors of the lens under the "
+                "handle were not checked (restore incomplete)",
+            ]
+        else:
+            if edge_floors:
+                # a kept run is judged at the sizes of its check, else at
+                # the floor heights of the start: the run may have replaced
+                # them
+                sizes = outcome.sizes or {}
+                for k in range(1, total - 1):
+                    height = sizes.get(k, start_heights[k])
+                    lens.surfaces[k].set_semi_aperture(height)
+            # Replaces the warnings of the start: the lens that stands,
+            # the result or the restored copy, is judged.
+            shortfalls: list[_Short] = []
+            floor_warnings = _floor_result_warnings(
+                groups, shortfalls, outcome.verdict != "pass"
+            )
+            worst = _worst(shortfalls)
+            if edge_floors and outcome.verdict == "pass":
+                # the kept lens carries derived paraxial heights; a
+                # failure is not said, as nothing of this run reads them
+                _store_heights(lens)
+    return _Pass(
+        build=build,
+        outcome=outcome,
+        lens=lens,
+        moved=moved,
+        warnings=floor_warnings,
+        stages=None if made is None else made.stages,
+        worst=worst,
+        left_out=build.left_out if made is None else made.left_out,
+    )
+
+
+def _second_advice(
+    kept: bool, stop_reason: str, maxiter: int, max_seconds: float
+) -> str:
+    """What to do about a second pass that had too little budget.
+
+    Args:
+        kept: Whether the first pass was kept; from the start lens the same call
+            would end the same way.
+        stop_reason: ``"time_budget"`` when the time was too little, else the
+            evaluations were.
+        maxiter: The evaluations of the whole call.
+        max_seconds: The optimizer's seconds of the whole call.
+
+    Returns:
+        The advice, or nothing when there is none.
+    """
+    if stop_reason == "time_budget":
+        name, had, most = "max_seconds", max_seconds, _MAX_SECONDS_RANGE[1]
+    else:
+        name, had, most = "maxiter", maxiter, _MAX_ITER_RANGE[1]
+    more = f"give more {name}" if had < most else ""
+    if not kept:
+        return more
+    again = "call optimize again from here"
+    return f"{again}, or {more}" if more else again
+
+
+def _with_advice(reason: str, advice: str) -> str:
+    """A reason with its advice behind a colon, or alone."""
+    return f"{reason}: {advice}" if advice else reason
+
+
+def _second_entry(
+    kept: bool,
+    why: str,
+    stop_reason: str | None,
+    iterations: int | None,
+    evaluations: int | None,
+    quality_before: float | None,
+    quality_after: float | None,
+) -> dict[str, Any]:
+    """The ``second_pass`` object of an answer."""
+    return {
+        "kept": kept,
+        "why": why,
+        "stop_reason": stop_reason,
+        "iterations": iterations,
+        "evaluations": evaluations,
+        "quality_before": _maybe_finite(quality_before),
+        "quality_after": _maybe_finite(quality_after),
+    }
+
+
+def _second_budget(
+    first: OptimizeOutcome,
+    variables: int,
+    staged: bool,
+    maxiter: int,
+    max_seconds: float,
+) -> tuple[int, float] | dict[str, Any] | None:
+    """What the first pass leaves for a second one.
+
+    STOP, a zoom and a step of a ramp are for the caller to ask.
+
+    Args:
+        first: The outcome of the first pass.
+        variables: The number of variables.
+        staged: Whether the call runs in two stages.
+        maxiter: The evaluations of the whole call.
+        max_seconds: The optimizer's seconds of the whole call.
+
+    Returns:
+        ``(evaluations, seconds)`` when a second pass may start; the
+        ``second_pass`` object when only the budget is missing; None when none
+        would follow anyway.
+    """
+    if (
+        first.stop_reason != "converged"
+        or first.verdict == "refused"
+        or first.evaluations is None
+    ):
+        return None
+    evaluations = maxiter - first.evaluations
+    seconds = max_seconds - (_maybe_finite(first.run_time_s) or 0.0)
+    # for each run: the measuring, and one step
+    runs = 2 if staged else 1
+    if seconds < runs * _MAX_SECONDS_RANGE[0]:
+        what, stop_reason = "time", "time_budget"
+    elif evaluations < runs * (2 * variables + 3):
+        what, stop_reason = "evaluations", "max_iter"
+    else:
+        return evaluations, seconds
+    kept = first.verdict == "pass"
+    advice = _second_advice(kept, stop_reason, maxiter, max_seconds)
+    why = _with_advice(f"no {what} left for it", advice)
+    return _second_entry(False, why, stop_reason, 0, 0, None, None)
+
+
+class _Ruling(NamedTuple):
+    """Which of two passes' lenses stands, and why.
+
+    Attributes:
+        stands: Whether the second one does.
+        row: The row of the table that decided, 1 to 5; 0 when an image merit
+            cannot be read.
+        reason: Why it does not stand, or why it does when the floors decided.
+    """
+
+    stands: bool
+    row: int
+    reason: str | None = None
+
+
+def _short_floor(short: _Short, verb: str) -> str:
+    """The words for a gap that is, or was, short of a floor the caller gave."""
+    return (
+        f"{_gap_name(short.surface)} {verb} short of the floor of "
+        f"{short.floor:.4g} mm you gave"
+    )
+
+
+def _second_stands(first: _Pass, second: _Pass, given: bool) -> _Ruling:
+    """Say which lens stands, of a first pass and a second that may.
+
+    Args:
+        first: The first pass.
+        second: The second, kept by its own run and with a step accepted.
+        given: Whether the caller gave the floors; default floors do not count.
+
+    Returns:
+        The ruling.
+    """
+    if first.outcome.verdict != "pass":
+        return _Ruling(True, 1)
+    a = _maybe_finite(first.outcome.quality_after)
+    b = _maybe_finite(second.outcome.quality_after)
+    if a is None or b is None:
+        return _Ruling(False, 0, "the image merit could not be read")
+    before = first.worst if given else None
+    after = second.worst if given else None
+    # an unjudged floor counts as whole on the first lens, as broken on the second
+    if before is not None and before.gap is None:
+        before = None
+    worse_floors = after is not None and (before is None or after.share > before.share)
+    if merit_no_worse(a, b):
+        if not worse_floors:
+            return _Ruling(True, 2)
+        light = any(w.startswith("floors_light:") for w in second.warnings)
+        is_now = None if after.gap is None else f"is {after.gap:.4g} mm,"
+        if not light and after.share <= _MOST_SHORT:
+            return _Ruling(True, 3, f"the {_short_floor(after, is_now)}")
+        if is_now is not None and after.share > _MOST_SHORT:
+            reason = f"its {_short_floor(after, is_now)}"
+        elif light:
+            reason = "it held your floors only lightly"
+        else:
+            reason = "its floors could not be checked"
+        return _Ruling(False, 3, reason)
+    if before is not None and after is None:
+        return _Ruling(
+            True,
+            4,
+            f"after the first pass the image was better (quality {_quality_text(a)}), "
+            f"but the {_short_floor(before, 'was')}",
+        )
+    return _Ruling(
+        False,
+        5,
+        f"the image got worse (quality {_quality_text(a)} -> {_quality_text(b)})",
+    )
+
+
+@dataclass
+class _Spent:
+    """What the second pass spent outside its runs, and whether all is counted.
+
+    Attributes:
+        known: Whether the count of every measuring and run is known.
+        evaluations: The evaluations of a measuring whose run did not start.
+        seconds: The seconds of such a measuring; also those of a measuring that
+            raised, and of the measuring before a run that raised.
+        short: Why that run did not start, as a ``stop_reason``, or None.
+    """
+
+    known: bool = True
+    evaluations: int = 0
+    seconds: float = 0.0
+    short: str | None = None
+
+
+@dataclass(frozen=True)
+class _Second:
+    """What the second pass of a call came to.
+
+    Attributes:
+        done: Its pass, judged, or None when no run of it ended.
+        evaluations: The evaluations of the call's second part, the measurings
+            with them, or None when one count is not known.
+        seconds: The seconds of that part, or None when unknown.
+        stop_reason: How it ended.
+        why: Why it came to nothing, when ``done`` is None.
+        given: Whether the caller gave the floors.
+    """
+
+    done: _Pass | None
+    evaluations: int | None
+    seconds: float | None
+    stop_reason: str | None
+    why: str
+    given: bool
+
+
+def _ruling(first: _Pass, second: _Second) -> _Ruling | None:
+    """The ruling on a second pass, or None when it cannot stand at all.
+
+    It can only when today's rules keep it and it accepted a step.
+    """
+    done = second.done
+    if done is None or done.outcome.verdict != "pass" or not done.outcome.iterations:
+        return None
+    return _second_stands(first, done, second.given)
+
+
+def _second_object(first: _Pass, second: _Second) -> dict[str, Any]:
+    """The ``second_pass`` object of the answer, of a second pass that began.
+
+    Args:
+        first: The first pass.
+        second: What the second came to.
+
+    Returns:
+        What the second pass was by itself.
+    """
+    done = second.done
+    if done is None:
+        return _second_entry(
+            False, second.why, second.stop_reason, 0, second.evaluations, None, None
+        )
+    outcome = done.outcome
+    ruling = _ruling(first, second)
+    if ruling is not None and not ruling.stands:
+        why = ruling.reason
+    elif ruling is not None or outcome.verdict != "pass":
+        why = outcome.why
+    elif second.stop_reason == "cancelled":
+        why = "stopped"
+    else:
+        why = "no step was accepted"
+    return _second_entry(
+        ruling is not None and ruling.stands,
+        why,
+        second.stop_reason,
+        outcome.iterations,
+        second.evaluations,
+        outcome.quality_before,
+        outcome.quality_after,
+    )
+
+
+def _call_notes(first: _OptimizeBuild, chosen: _Pass) -> list[str]:
+    """The start notes of a call whose second pass's lens stands.
+
+    Args:
+        first: The build of the first pass, whose ``floor_start`` speaks of the
+            call's start.
+        chosen: The second pass.
+
+    Returns:
+        The notes of its build, with that ``floor_start``, and the
+        ``floor_left_out`` of the build its lens came from, unless its warnings
+        say it.
+    """
+    drop = ("floor_start:", "floor_left_out:")
+    notes = [n for n in chosen.build.start_notes if not n.startswith(drop)]
+    notes += [n for n in first.start_notes if n.startswith("floor_start:")]
+    if chosen.left_out is not None and chosen.left_out not in chosen.warnings:
+        notes.append(chosen.left_out)
+    return notes
+
+
+def _join(first: _Pass, second: _Second | None, stopped: bool = False) -> _Pass:
+    """Make one result of the passes of a call, to be answered as one.
+
+    Args:
+        first: The first pass.
+        second: What the second came to, or None when none began.
+        stopped: Without a second pass, whether STOP came just before it; with
+            one, ``second.stop_reason`` says whether STOP ended it.
+
+    Returns:
+        The pass whose lens stands, the first when neither does, with the counts,
+        the end and the words of the whole call.
+    """
+    ruling = None if second is None else _ruling(first, second)
+    done = None if second is None else second.done
+    stands = ruling is not None and ruling.stands
+    chosen = done if stands else first
+    mine, theirs = first.outcome, None if done is None else done.outcome
+    changes: dict[str, Any] = {}
+    moved, build = chosen.moved, chosen.build
+    if stands:
+        iterations = theirs.iterations
+        if mine.verdict == "pass":  # the second started from the first's lens
+            iterations += mine.iterations
+            moved = moved or first.moved
+        before, after = mine.quality_before, theirs.quality_after
+        word = "merit" if first.build.applied is None else "quality"
+        floors = ""
+        if first.build.start_floors is not None:  # two stages judged the start
+            start = _maybe_finite(before), first.build.start_floors[1]
+            short = 0.0 if done.worst is None else done.worst.share
+            floors = _floor_words(_stands(start, (_maybe_finite(after), short)), short)
+        why = f"{floors}{word} {_quality_text(before)} -> {_quality_text(after)}"
+        why = f"{why}; the lens verifies"
+        if ruling.row == 3:
+            why = f"{ruling.reason}; {why}"
+        elif ruling.row == 4:
+            why = f"{why}; {ruling.reason}"
+        changes = {
+            "why": why,
+            "merit_before": before,
+            "merit_after": after,
+            "quality_before": before,
+            "iterations": iterations,
+        }
+        build = replace(build, start_notes=_call_notes(first.build, done))
+    elif ruling is not None and ruling.row == 3:
+        changes["why"] = (
+            f"{mine.why}; a second pass reached quality "
+            f"{_quality_text(theirs.quality_after)}, but {ruling.reason}, so its "
+            "lens was not taken"
+        )
+    if second is not None:
+        stopped = second.stop_reason == "cancelled"
+    if stopped:
+        changes["stop_reason"] = "cancelled"
+        changes["optimizer_message"] = "cancelled by user"
+    if second is not None:
+        counts = (mine.evaluations, second.evaluations)
+        times = [t for t in (mine.run_time_s, second.seconds) if t is not None]
+        changes["evaluations"] = None if None in counts else sum(counts)
+        changes["run_time_s"] = sum(times) if times else None
+        changes["budget_reached"] = (
+            mine.budget_reached
+            or (theirs is not None and theirs.budget_reached)
+            or second.stop_reason == "time_budget"
+        )
+    if second is not None or stopped:  # the first pass had ended
+        changes["stopped_at_start"] = False
+    stages = first.stages
+    if stages is not None:
+        both = [(1, stages), (2, [] if done is None else done.stages or [])]
+        stages = [{**entry, "pass": n} for n, part in both for entry in part]
+    return replace(
+        chosen,
+        build=build,
+        outcome=replace(chosen.outcome, **changes),
+        moved=moved,
+        stages=stages,
+        lost_steps=not stands and theirs is not None and bool(theirs.iterations),
     )
 
 
@@ -5854,7 +6782,7 @@ def _air_crossed_warnings(
     ]
 
 
-def _stopped_warnings(outcome: OptimizeOutcome) -> list[str]:
+def _stopped_warnings(outcome: OptimizeOutcome, lost_steps: bool = False) -> list[str]:
     """Return the ``run_stopped`` text of a run that STOP ended, else nothing.
 
     With a step accepted it names the step and not the lens: a run that got
@@ -5863,12 +6791,18 @@ def _stopped_warnings(outcome: OptimizeOutcome) -> list[str]:
 
     Args:
         outcome: The outcome of one optimize run outside a ramp.
+        lost_steps: ``_Pass.lost_steps``.
 
     Returns:
         One warning, or none.
     """
     if outcome.stop_reason != "cancelled":
         return []
+    if lost_steps:
+        return [
+            "run_stopped: the run was stopped in its second pass, and the work of "
+            "that pass was discarded. Tell the user."
+        ]
     if outcome.iterations:
         return [
             "run_stopped: the run was stopped; the last accepted step is step "
@@ -5902,7 +6836,8 @@ class _StepObserver:
         check: Whether to tell, when the optimizer ends, that the result is
             being checked. Not for a step of a ramp, whose next step runs on.
             The attribute of this name may be replaced by a function of the
-            optimizer's result that says so.
+            optimizer's result that says whether no run can follow; if it says
+            no, the word is owed until :meth:`say_check`.
         offset: The steps sent before this attempt, added to every ``iter``.
         merit: What ``merit`` reads, instead of the problem's own merit.
         firm: ``(rows, weight)``: the operands of ``setup`` that are told with
@@ -5929,6 +6864,7 @@ class _StepObserver:
         self._zoom = None if zoom is None else zoom[0]
         self._views = [] if zoom is None else list(zoom[1])
         self.check = check
+        self.owed = False
         self.iterations = 0
         self._offset = offset
         self._merit = (lambda: problem.sum_squared()) if merit is None else merit
@@ -5941,8 +6877,12 @@ class _StepObserver:
             self._aiming = dict(lens.ray_tracer.ray_aiming_config)
 
     def on_start(self, state: Any) -> None:
-        """Note when the optimizer started; the session opens the run itself."""
+        """Note when the optimizer started; the session opens the run itself.
+
+        A run that reached the optimizer takes back what an earlier one owed.
+        """
         self.started = time.monotonic()
+        self.owed = False
 
     def on_step(self, state: Any) -> None:
         """Count this step, and publish it when the throttle says one may go.
@@ -5951,9 +6891,10 @@ class _StepObserver:
         start of a depth-0 tool call's work, never a step's: this runs on the
         optimizer thread, where a dial would spend its connect timeout inside
         the run and have the run answer for it. A viewer that appears while a
-        run is going is therefore picked up by the next tool call, not by the
-        next step, and a step that arrives while no link is open —
-        or before the throttle's quarter second is up — is over here.
+        run is going is therefore picked up by the link's own thread, where
+        the server runs one, or by the next tool call, never by the next step,
+        and a step that arrives while no link is open — or before the
+        throttle's quarter second is up — is over here.
         """
         self.iterations += 1
         if not self._link.connected or not self._link.step_due():
@@ -6028,10 +6969,10 @@ class _StepObserver:
 
         On a zoom there is one variable per variable of the problem, each with
         the name of the position whose gap it is, or null for one that all
-        positions share; no operands are sent.
+        positions share; no operands are sent. The event is built without a
+        linked window too, for one that comes later, but then with a null
+        merit.
         """
-        if not self._link.connected:
-            return
         variables = []
         for row in rows:
             variable = _variable_entry(row)
@@ -6058,7 +6999,8 @@ class _StepObserver:
             "variables": variables,
             "operands": operands,
             "start": self._values(),
-            "merit": self._read(self._merit),
+            # not worth a trace for nobody: a late curve starts with a step
+            "merit": self._read(self._merit) if self._link.connected else None,
             "surfaces": len(self._lens.surfaces),
             "default_merit": default_merit,
         }
@@ -6067,15 +7009,25 @@ class _StepObserver:
         self._link.publish(event)
 
     def on_end(self, state: Any, result: Any) -> None:
-        """Say that the result is now being checked; the session closes the run.
+        """Say that the result is now being checked, or owe it.
 
         The check of a result takes time after the optimizer's last step, and a
-        person watching has nothing left to stop.
+        person watching has nothing left to stop. The session closes the run.
         """
         with contextlib.suppress(Exception):  # the run must not answer for it
             check = self.check
-            if not (check(result) if callable(check) else check):
+            if not check:
                 return
+            self.owed = True
+            if not callable(check) or check(result):
+                self.say_check()
+
+    def say_check(self) -> None:
+        """Say that the result is being checked, if that is still owed."""
+        if not self.owed:
+            return
+        self.owed = False
+        with contextlib.suppress(Exception):
             self._link.publish(
                 {
                     "event": "run",
@@ -6084,6 +7036,33 @@ class _StepObserver:
                     "stop_reason": None,
                 }
             )
+
+    def following(
+        self,
+        problem: OptimizationProblem,
+        lens: Optic,
+        merit: Callable[[], Any] | None = None,
+    ) -> _StepObserver:
+        """The observer of the call's next run; its steps go on from this one's.
+
+        What this one owes goes to it, until its run reaches the optimizer.
+
+        Args:
+            problem: The problem of that run.
+            lens: Its lens.
+            merit: What its ``merit`` reads, or None for the problem's own.
+        """
+        later = _StepObserver(
+            self._link,
+            problem,
+            lens,
+            self._handle,
+            check=True,
+            offset=self._offset + self.iterations,
+            merit=merit,
+        )
+        later.owed = self.owed
+        return later
 
 
 class DesignSession(LensSession):
@@ -6108,14 +7087,14 @@ class DesignSession(LensSession):
         """
         super().__init__(root)
         self._lock = threading.RLock()
-        # The watch link: it starts no thread and reads no file
-        # until a viewer writes its port file under the root. ``_watch_depth``
+        # The watch link: it starts no thread and reads no file until a
+        # tool call or, where the server started it, the link's following
+        # thread finds a viewer's port file under the root. ``_watch_depth``
         # counts the ``_exclusive`` blocks this thread has entered, so a tool
         # called by another tool is not a second call; ``_watch_owner`` says
         # whether the body running now is that outermost call; ``_watch_ramp``
         # carries the ramp's one token and the caller's real handle down into
-        # the optimize call of each of its steps; ``_watch_last`` is the
-        # ``(handle, tool)`` of the last call that changed a lens.
+        # the optimize call of each of its steps.
         self._watch = WatchLink(self.root, on_link=self._watch_greet)
         self._watch_depth = 0
         self._watch_owner = False
@@ -6123,14 +7102,12 @@ class DesignSession(LensSession):
         # True while ramp_aperture runs: its "default" floors are the full
         # shares with the heavy weight, not the capped ones.
         self._full_floors = False
-        self._watch_last: tuple[str, str] | None = None
         # The handles that are zoom lenses, each with its table of positions.
         self._zooms: dict[str, Zoom] = {}
+        # The handles whose lens has a mounting rim; no lens object carries it.
+        self._rims: dict[str, design_verify.Rim] = {}
         # The files that held pickups or solves when load_lens last read them.
         self._linked_files: set[Path] = set()
-        # True while the outermost call is get_viewer_lens: a link it opens
-        # is not greeted, so the pull does not replace what the person edited.
-        self._watch_pulling = False
         # The window open_viewer started last, until a link opens or it ends.
         self._viewer_process: subprocess.Popen | None = None
 
@@ -6206,13 +7183,15 @@ class DesignSession(LensSession):
         try:
             # open_viewer dials itself, after it has read which window it started
             if outermost and name != "open_viewer":
-                self._watch_pulling = name in _WINDOW_TOOLS
-                try:
+                # a link a window tool opens is not greeted, so that the kept
+                # lens does not replace what the person edited
+                if name in _WINDOW_TOOLS:
+                    self._watch.poll(greet=False)
+                else:
                     self._watch.poll()
-                finally:
-                    self._watch_pulling = False
             try:
-                zoomed = self._zoomed_handle(call) if outermost else None
+                named = self._named_handle(call) if outermost else None
+                zoomed = named if named in self._zooms else None
                 if zoomed is not None and name not in _ZOOM_TOOLS:
                     raise refuse(
                         Refusal.UNSUPPORTED_SYSTEM,
@@ -6228,6 +7207,8 @@ class DesignSession(LensSession):
                     result["zoom"] = zoom_table(
                         self._lenses[zoomed], self._zooms[zoomed]
                     )
+                if name == "describe_lens":
+                    _tell_rim(result, self._rims.get(named))
             except BaseException as exc:
                 if outermost:
                     code = _refusal_code(exc)
@@ -6239,15 +7220,15 @@ class DesignSession(LensSession):
         finally:
             self._watch_owner = saved
 
-    def _zoomed_handle(self, call: Callable[[], Any]) -> str | None:
-        """Return the zoom lens a tool call names as its ``handle``, if it does.
+    def _named_handle(self, call: Callable[[], Any]) -> str | None:
+        """Return the text a tool call gives as its ``handle``, if it does.
 
         Args:
             call: The bound tool body, a ``functools.partial``.
 
         Returns:
-            The handle, or None for a call without a ``handle`` that is one of a
-            zoom. Arguments that do not fit the tool are left to the call.
+            The handle, or None for a call without a ``handle`` that is a text.
+            Arguments that do not fit the tool are left to the call.
         """
         if not isinstance(call, functools.partial):
             return None
@@ -6258,7 +7239,7 @@ class DesignSession(LensSession):
         except TypeError:
             return None
         handle = bound.arguments.get("handle")
-        return handle if isinstance(handle, str) and handle in self._zooms else None
+        return handle if isinstance(handle, str) else None
 
     def _position(
         self, handle: str, position: int | None
@@ -6408,6 +7389,53 @@ class DesignSession(LensSession):
             f"{zoom.names[0]}; verify_lens judges all positions."
         ]
 
+    def _set_rim(self, handle: str, rim: design_verify.Rim | None) -> None:
+        """Give the lens under ``handle`` this mounting rim, or none."""
+        if rim is None:
+            self._rims.pop(handle, None)
+        else:
+            self._rims[handle] = rim
+
+    def _judge_at_rim(
+        self, handle: str, warns: list[str], floors: dict[str, float] | None
+    ) -> bool:
+        """Check the lens kept under ``handle`` once more, at its mounting rim.
+
+        It is ``verify_lens`` that is asked, so that this says what it says next.
+        The shape warnings of its check take the place of those in ``warns``, and
+        a ``rim`` warning stands first when the lens fails or cannot be checked.
+
+        Args:
+            handle: The handle whose lens was just kept.
+            warns: The warnings of the call, changed in place.
+            floors: The floors of the run that was kept, or None without.
+
+        Returns:
+            Whether the lens was checked and fails; False without a rim.
+        """
+        if handle not in self._rims:
+            return False
+        zoom = self._zooms.get(handle)
+        names = () if zoom is None else zoom.names
+        try:
+            report = self.verify_lens(handle)
+            note, fails = _rim_note(report, floors)
+        except Exception as exc:  # noqa: BLE001 - the run is kept all the same
+            text = str(exc)
+            if not _is_refusal_text(text):
+                text = f"{type(exc).__name__}: {text}"
+            warns.insert(0, _rim_unchecked(text))
+            return False
+        # a lens that was not judged keeps what the check at the beam said
+        if fails or note is None:
+            old = [i for i, text in enumerate(warns) if _of_shape(text, names)]
+            at = old[0] if old else len(warns)
+            warns[:] = [text for text in warns if not _of_shape(text, names)]
+            warns[at:at] = [t for t in report["warnings"] if _of_shape(t, names)]
+        if note is not None:
+            warns.insert(0, note)
+        return fails
+
     def _publish_quietly(self, publish: Callable[[], None]) -> None:
         """Run one publication; a viewer is never the reason a tool fails.
 
@@ -6448,18 +7476,24 @@ class DesignSession(LensSession):
         event = {"event": "call", "tool": tool, "ok": ok, "code": code}
         self._watch.publish(event)
 
-    def _watch_lens(self, handle: str, tool: str) -> None:
-        """Record the lens a tool left, and publish it when a viewer is linked.
+    def _watch_lens(
+        self,
+        handle: str,
+        tool: str,
+        out: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        """Hand the lens a tool left to the link, linked or not.
 
-        The record is kept whichever way the link stands, so a viewer that
-        opens later is shown the lens of the last call that changed one, under
-        the name of that tool.
+        The link keeps it, so a viewer that opens later is shown the lens of
+        the last call that changed one, under the name of that tool.
+
+        Args:
+            handle: The lens.
+            tool: The tool that left it.
+            out: Where the event goes: ``publish`` when None, or ``keep``.
         """
         lens = self._lenses.get(handle)
         if lens is None:
-            return
-        self._watch_last = (handle, tool)
-        if not self._watch.connected:
             return
         event = {
             "event": "lens",
@@ -6474,15 +7508,11 @@ class DesignSession(LensSession):
                 for row in zoom_table(lens, zoom)
             ]
             event["zoom"] = _zoom_event(zoom.names, zoom.surfaces, gaps)
-        self._watch.publish(event)
+        (out or self._watch.publish)(event)
 
     def _watch_greet(self) -> None:
-        """Give a viewer that has just opened the lens it would otherwise miss."""
+        """Note that a viewer has just opened; the link greets it itself."""
         self._viewer_process = None  # a window is here: none is waited for
-        if self._watch_last is None or self._watch_pulling:
-            return
-        handle, tool = self._watch_last
-        self._watch_lens(handle, tool)
 
     def _watch_run(
         self,
@@ -6510,14 +7540,18 @@ class DesignSession(LensSession):
     def close(self) -> None:
         """Drop the watch link, leaving the lenses alone.
 
-        It closes the link's socket and joins its two daemon threads with a
-        bounded wait, so no thread outlives the server that was streaming to
-        the viewer. It waits for a tool that is still running rather than
-        pulling the link out from under it, which is why the server's exit hook
-        is :meth:`_shutdown_watch` and not this. Calling it twice, or with no
-        viewer ever having appeared, is allowed and costs nothing.
+        It tells the link's following thread to end, closes the socket and
+        joins the link's two daemon threads with a bounded wait, so neither
+        outlives the server that was streaming to the viewer. It waits for a
+        tool that is still running rather than pulling the link out from under
+        it, and the following thread goes on looking until then. That wait is
+        why the server's exit hook is :meth:`_shutdown_watch` and not this.
+        Calling it twice, or with no viewer ever having appeared, is allowed
+        and costs nothing. The tools still work afterwards and find a window at
+        their calls.
         """
         with self._exclusive():
+            self._watch.unfollow()
             self._watch.close()
 
     def _shutdown_watch(self) -> None:
@@ -6529,8 +7563,10 @@ class DesignSession(LensSession):
         the interpreter sit out the rest of that budget. The link keeps its own
         lock and bounded joins, so closing it needs nothing of the session's.
         An armed run is cancelled first, so it ends instead of streaming to a
-        viewer that has already gone.
+        viewer that has already gone. The link's following thread is told to
+        end first and is not waited for.
         """
+        self._watch.unfollow()
         self._watch.cancel_run()
         self._watch.disarm()
         self._watch.close()
@@ -6601,7 +7637,8 @@ class DesignSession(LensSession):
         only one position was loaded. A lens that comes with pickups or solves
         keeps its values and not the links: a ``links_fixed`` warning names
         them. A paraxial lens gets real ray aiming, and a ``ray_aiming``
-        warning says so.
+        warning says so. A ``.json`` file saved with a mounting rim gives the
+        handle that rim.
 
         Args:
             path: An Optiland JSON, Zemax (.zmx), CODE V (.seq) or OSLO (.len)
@@ -6643,17 +7680,22 @@ class DesignSession(LensSession):
             said: list[str] = []
             not_taken: list[str] = []
             rebuilt = None
+            rim = None
             if sample is None and path is not None:
                 file = self._resolve(path)
                 if file.suffix.lower() == ".json":
+                    rim = _file_rim(file)  # refused before a handle is stored
                     data = _zoom_file_data(file)
                     if data is not None:
                         result = self._load_zoom(data)
                         self._linked_files.discard(file)  # a zoom has no links
+                        self._set_rim(result["handle"], rim)
                         return result
                     window, not_taken = _window_zoom(file)
                     if window is not None:
-                        return self._load_window_zoom(file, *window)
+                        result = self._load_window_zoom(file, *window)
+                        self._set_rim(result["handle"], rim)
+                        return result
                     rebuilt = _json_without_links(file)
             if rebuilt is not None:
                 lens, texts = rebuilt
@@ -6694,6 +7736,7 @@ class DesignSession(LensSession):
             if rebuilt is None:
                 texts = self._take_off_links(result["handle"])
             lens = self._lenses[result["handle"]]
+            links.gaps_from_positions(lens)
             fixed: list[str] = []
             if texts:
                 where = "the file"
@@ -6718,6 +7761,7 @@ class DesignSession(LensSession):
                 *vignetting_warnings(lens),
                 *not_taken,
             ]
+            self._set_rim(result["handle"], rim)
             return result
 
     def _take_off_links(self, handle: str) -> list[str]:
@@ -6808,6 +7852,7 @@ class DesignSession(LensSession):
             warns: The warnings of set_zoom.
             fixed: The ``links_fixed`` warning, if there is one.
         """
+        links.gaps_from_positions(lens)
         warnings_of_load = [
             *_real_aiming(lens),
             *fixed,
@@ -6843,7 +7888,7 @@ class DesignSession(LensSession):
         """Return a new handle holding an independent copy of a lens.
 
         Use it for variants and as a manual undo. A zoom lens is copied with its
-        positions.
+        positions, a lens with a mounting rim with its rim.
 
         Args:
             handle: A handle returned by load_lens or new_lens.
@@ -6852,6 +7897,7 @@ class DesignSession(LensSession):
             result = self._store(copy.deepcopy(self._get(handle)))
             if handle in self._zooms:
                 self._zooms[result["handle"]] = self._zooms[handle]
+            self._set_rim(result["handle"], self._rims.get(handle))
             return result
 
     def set_zoom(
@@ -6957,8 +8003,9 @@ class DesignSession(LensSession):
         wavelength_weights: list[float] | None = None,
         vignetting: list[list[float]] | None = None,
         ray_aiming: str | None = None,
+        rim: dict[str, Any] | str | None = None,
     ) -> dict[str, Any]:
-        """Replace the aperture, fields and wavelengths of a lens.
+        """Replace the aperture, fields and wavelengths of a lens; give it a rim.
 
         Everything given replaces what was there. On any error the lens is left
         unchanged. A call that changes nothing is refused with [no_effect]. A
@@ -6968,7 +8015,12 @@ class DesignSession(LensSession):
         another aperture than objectNA or fields by angle; ``warnings`` says so.
 
         To change only the ray aiming, give handle and ray_aiming alone;
-        everything else then stays as it is.
+        everything else then stays as it is. The same with rim alone.
+
+        The mounting rim says how large the elements are: verify_lens, evaluate
+        and grade read edges there. Without one they read them at the beam. The
+        edge floors of optimize and ramp_aperture hold edges at the beam, not at
+        the rim.
 
         Args:
             handle: A handle returned by load_lens or new_lens.
@@ -6991,9 +8043,17 @@ class DesignSession(LensSession):
             ray_aiming: Optional "robust" (real, the default for new and loaded
                 lenses), "iterative" or "paraxial". With the six: omit to leave
                 it as it is.
+            rim: Optional {"margin_mm": number of 0 or more, "ratio": number above
+                0 and at most 1}, one or both: an element is as large as the
+                larger of beam + margin_mm and beam / ratio, ratio being the clear
+                part of the diameter (0.9 for a rim of a tenth). "none" takes it
+                off; omit to leave it. With the six, with ray_aiming, with both or
+                alone. It stays with the handle and goes into its .json files. Not
+                for a lens with a mirror.
 
         Returns:
-            ``readback`` (the settings re-read from the lens), the system
+            ``readback`` (the settings re-read from the lens, and ``rim`` when the
+            lens has one), the system
             check, any warnings (a ``glass_range`` warning names a glass used at
             a wavelength outside its data), and the first-order properties, or
             null with the reason when the lens has no stop or no optical surface
@@ -7017,6 +8077,10 @@ class DesignSession(LensSession):
             missing = [name for name, value in system.items() if value is None]
             no_effect = "These settings are already on the lens."
             fix = None
+            held = self._rims.get(handle)
+            new_rim = _new_rim(rim, held, "rim")
+            if rim is not None and new_rim is not None:
+                _refuse_rim_on_mirrors(original)
             # Work on a copy so that a failure part-way leaves the lens as it was.
             if not missing:
                 values = self._system_values(**system, **weights, ray_aiming=ray_aiming)
@@ -7024,21 +8088,29 @@ class DesignSession(LensSession):
                 self._apply_system(lens, values)
                 ended = _end_telecentric(lens)
                 readback = _readback(lens)
-                if readback == _readback(original) and not ended:
+                if readback == _readback(original) and not ended and new_rim == held:
                     raise refuse(Refusal.NO_EFFECT, no_effect)
                 warns = [*ended, *_x_field_warnings(original)]
                 _update_paraxial(lens, warns)
             else:
                 extras = [name for name, value in weights.items() if value is not None]
-                _require_aiming_alone(missing, extras, ray_aiming)
-                _check_ray_aiming(ray_aiming)
-                if original.ray_tracer.ray_aiming_config["mode"] == ray_aiming:
+                only_rim = rim is not None and ray_aiming is None
+                if not (only_rim and len(missing) == len(system) and not extras):
+                    _require_aiming_alone(missing, extras, ray_aiming)
+                    _check_ray_aiming(ray_aiming)
+                mode = original.ray_tracer.ray_aiming_config["mode"]
+                if ray_aiming in (None, mode) and new_rim == held:
                     raise refuse(Refusal.NO_EFFECT, no_effect)
-                # The aiming and nothing else: no paraxial update.
-                fix = "the lens is unchanged; try another ray aiming"
+                # The aiming, the rim or both, nothing else: no paraxial update.
+                fix = (
+                    "the lens is unchanged; check it with verify_lens"
+                    if ray_aiming is None
+                    else "the lens is unchanged; try another ray aiming"
+                )
                 with _fail_as("the system was not accepted", fix=fix):
                     lens = copy.deepcopy(original)
-                    lens.ray_tracer.set_aiming(ray_aiming)
+                    if ray_aiming is not None:
+                        lens.ray_tracer.set_aiming(ray_aiming)
                 readback = _readback(lens)
                 warns = []
             # Check the new lens and take its first order while the handle still
@@ -7072,8 +8144,10 @@ class DesignSession(LensSession):
                 *self._zoom_note(handle),
                 *glass_range_warnings(lens),
             ]
+            _tell_rim(readback, new_rim)
             # last: nothing that can raise runs after the lens is stored
             self._lenses[handle] = lens
+            self._set_rim(handle, new_rim)
             return {
                 "handle": handle,
                 "readback": readback,
@@ -7095,7 +8169,9 @@ class DesignSession(LensSession):
         ``format`` written and any ``warnings`` the writer raised. A .zmx file
         does not carry ray aiming: for a lens traced with anything but
         "paraxial", a warning says so. Saving over a file that held pickups or
-        solves when load_lens read it gives a ``links_lost`` warning first.
+        solves when load_lens read it gives a ``links_lost`` warning first. A
+        ``.json`` file holds the lens's mounting rim; the other formats cannot,
+        and a ``rim_not_saved`` warning says so.
 
         A zoom lens is saved as ``.json`` only: the file holds every position,
         load_lens reads it back as a zoom, and the file is read back before it
@@ -7137,7 +8213,8 @@ class DesignSession(LensSession):
             temp: str | None = None
             texts: list[str] = []
             # built before the temporary file, so their refusals keep their codes
-            document = None if zoom is None else _zoom_document(lens, zoom)
+            rim = self._rims.get(handle)
+            document = None if zoom is None else _zoom_document(lens, zoom, rim)
             try:
                 fd, temp = tempfile.mkstemp(dir=target.parent, suffix=f".tmp{suffix}")
                 os.close(fd)
@@ -7150,7 +8227,8 @@ class DesignSession(LensSession):
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always")
                     if document is None:
-                        returned = writer(lens, temp)
+                        written = _written(lens, rim) if suffix == ".json" else lens
+                        returned = writer(written, temp)
                     else:
                         returned = save_obj_to_json(document, temp)
                 if isinstance(returned, list | tuple):
@@ -7158,8 +8236,12 @@ class DesignSession(LensSession):
                 texts.extend(str(w.message) for w in caught)
                 if zoom is not None:
                     _check_written_zoom(temp, lens, zoom)
+                if fmt == "zemax":
+                    _check_written_zemax(temp, lens)
                 os.replace(temp, target)
                 temp = None
+            except _ZmxPlacesError as exc:
+                raise refuse(Refusal.WRITE_FAILED, str(exc), fix=exc.fix) from exc
             except OSError as exc:
                 raise refuse(
                     Refusal.WRITE_FAILED, f"Could not write '{path}': {exc}"
@@ -7190,6 +8272,13 @@ class DesignSession(LensSession):
             unique = list(dict.fromkeys(text[:200] for text in texts))
             if len(unique) > 20:
                 unique = [*unique[:20], f"... {len(unique) - 20} more"]
+            if rim is not None and suffix != ".json":
+                unique = [
+                    f"rim_not_saved: a {suffix} file cannot hold the mounting rim of "
+                    "this lens. Keep a .json, or give the rim again with set_system "
+                    "after loading. Tell the user.",
+                    *unique,
+                ]
             if suffix == ".zmx" and aiming != "paraxial":
                 # In front of the finished list: neither cut nor counted.
                 lost = (
@@ -7687,12 +8776,11 @@ class DesignSession(LensSession):
         refused ``[optic_refused]`` with the handle unchanged. On a zoom lens
         the gaps of every position are scaled by the same factor, ``efl`` is
         that of position 0, and a factor that leaves a moving gap not finite or
-        equal at every position is refused the same way. With the object at a
-        finite distance the object distance and field heights are scaled too, so
-        magnification and angles stay; set the brief's distance and fields after
-        it. At infinity image heights stay and the field angle changes. A factor
-        that would leave the distance or the heights not finite is refused
-        ``[optic_refused]``.
+        equal at every position is refused the same way. Fields given as heights,
+        of the object or the image, are scaled too, and so is the object distance
+        of a near object, so magnification and angles stay; set the brief's
+        aperture, distance and fields after it. A factor that would leave the
+        distance or the heights not finite is refused ``[optic_refused]``.
 
         Args:
             handle: A handle returned by load_lens or new_lens.
@@ -7703,11 +8791,13 @@ class DesignSession(LensSession):
             ``changed`` (the scale factor, the EFL, the F/# and the aperture
             before and after, re-read from the lens), ``readback`` (the
             surfaces, with the re-read ``efl_mm`` and ``fno``), the system
-            check and any ``warnings``. For a near object ``changed`` also has
-            ``object_distance_mm_before`` and ``object_distance_mm``, and with
-            fields by height ``field_max_mm_before`` and ``field_max_mm``, and an
-            ``object_scaled`` warning says so. On a zoom lens also ``positions``,
-            as set_zoom answers them.
+            check and any ``warnings``. With fields by height ``changed`` also has
+            ``field_max_mm_before`` and ``field_max_mm``, for a near object
+            ``object_distance_mm_before`` and ``object_distance_mm``; an
+            ``object_scaled`` warning (near object) or a ``field_scaled`` one
+            (fields by height at infinity) says so. A mounting rim is not scaled;
+            a ``rim_kept`` warning says so for a margin above 0. On a zoom lens also
+            ``positions``, as set_zoom answers them.
         """
         with self._exclusive():
             original = self._get(handle)
@@ -7759,13 +8849,13 @@ class DesignSession(LensSession):
                 distance = _scalar(original.surfaces.get_thickness(0))
                 if not math.isfinite(distance * scale):
                     lost = "object distance"
-                elif by_height:
-                    heights = (
-                        (_scalar(field.x) * scale, _scalar(field.y) * scale)
-                        for field in original.fields
-                    )
-                    if not all(math.isfinite(x * x + y * y) for x, y in heights):
-                        lost = "field heights"
+            if lost is None and by_height:
+                heights = (
+                    (_scalar(field.x) * scale, _scalar(field.y) * scale)
+                    for field in original.fields
+                )
+                if not all(math.isfinite(x * x + y * y) for x, y in heights):
+                    lost = "field heights"
             if lost is not None:
                 raise refuse(
                     Refusal.OPTIC_REFUSED,
@@ -7776,9 +8866,9 @@ class DesignSession(LensSession):
             lens = copy.deepcopy(original)
             with _fail_as("scale_lens could not scale the system"):
                 aperture_before = _aperture(original)
-                # scale_system scales the object distance; the heights go with it,
-                # so that the lens sees the same object at another size
-                if near and by_height:
+                # scale_system leaves the fields: heights are lengths of the lens
+                # too, and scaled here its angles stay
+                if by_height:
                     for field in lens.fields:
                         field.x = _scalar(field.x) * scale
                         field.y = _scalar(field.y) * scale
@@ -7828,7 +8918,9 @@ class DesignSession(LensSession):
                     )
                 aperture_after = _aperture(lens)
                 moved, warning = (
-                    _scaled_object(original, lens, by_height) if near else ({}, None)
+                    _scaled_with_lens(original, lens, near, by_height)
+                    if near or by_height
+                    else ({}, None)
                 )
             changed = json_safe(
                 {
@@ -7854,6 +8946,13 @@ class DesignSession(LensSession):
             result["readback"]["fno"] = json_safe(fno_after)
             if warning is not None:
                 result["warnings"].append(warning)
+            kept = self._rims.get(handle)
+            if kept is not None and kept.margin_mm > 0:
+                result["warnings"].append(
+                    "rim_kept: the mounting rim is not scaled, its margin is still "
+                    f"{kept.margin_mm:g} mm; set_system with rim gives the lens "
+                    "another. Tell the user."
+                )
             if rows is not None:
                 result["positions"] = rows
             return result
@@ -7888,8 +8987,8 @@ class DesignSession(LensSession):
                 "conic" and "is_stop". At most one row may set ``is_stop``.
             system: Optional keyword arguments for set_system, including
                 aperture_type, aperture_value, field_type, fields, wavelengths
-                and primary_index, plus the optional weights, vignetting and
-                ray_aiming.
+                and primary_index, plus the optional weights, vignetting,
+                ray_aiming and rim.
             object_distance: The object distance in mm, or "Infinity" (default);
                 "-Infinity" is refused.
 
@@ -7903,6 +9002,8 @@ class DesignSession(LensSession):
         with self._exclusive():
             original = self._get(handle)
             values = None
+            rim = None
+            held = self._rims.get(handle)
             if system is not None:
                 if not isinstance(system, dict):
                     raise refuse(
@@ -7924,7 +9025,11 @@ class DesignSession(LensSession):
                         f"system must give {', '.join(missing)}; the keys are "
                         f"{', '.join(_SYSTEM_KEYS)}.",
                     )
-                values = self._system_values(**system)
+                rim = system.get("rim")
+                values = self._system_values(
+                    **{key: value for key, value in system.items() if key != "rim"}
+                )
+            new_rim = _new_rim(rim, held, "rim")
             band = _band(
                 original.wavelengths.get_wavelengths()
                 if values is None
@@ -7971,10 +9076,13 @@ class DesignSession(LensSession):
                 same_system = system_readback is None or system_readback == _readback(
                     original
                 )
-            unchanged = same_surfaces and same_system and not ended
+            # the new surfaces hold no mirror, so a rim is never refused here
+            unchanged = same_surfaces and same_system and not ended and new_rim == held
             glass = glass_range_warnings(lens)
             result = self._finish_edit(handle, lens, changed, unchanged=unchanged)
+            self._set_rim(handle, new_rim)
             if system_readback is not None:
+                _tell_rim(system_readback, new_rim)
                 result["readback"]["system"] = system_readback
             result["warnings"] += [*ended, *glass]
             return result
@@ -7992,18 +9100,23 @@ class DesignSession(LensSession):
         The helpers trace the chief ray, the marginal ring and a hexapolar
         bundle at the fields 0, 0.7 and 1.0 of the lens's own full field, at
         every wavelength, and compute each element's edge thickness from the
-        traced semi-diameters. Those are of the beam that fills the real stop:
+        traced semi-diameters: at the beam, or at the rim when the lens has one
+        (set_system). Those are of the beam that fills the real stop:
         a lens with paraxial ray aiming is traced a second time with robust
         aiming, and the sizes are of that trace alone when none of its rays is
         lost, else the larger of both. A ``real_aiming`` warning says that the
         second trace failed, so that the sizes are those of the paraxial aiming,
-        whose beam can be narrower. The lens is read, never changed, and a check
+        whose beam can be narrower. A lens that lets in less than 99 % of the axial
+        beam its aperture asks for, by robust aiming, fails the check
+        ``axial_beam``. The lens is read, never changed, and a check
         that could not be judged is reported as ``not_evaluated`` with its reason
         rather than as a failure. An air
         space between elements whose on-axis or edge thickness is 0 or less
-        (the elements touch or cross) fails verify. Centre and edge are checked,
-        not the zones between them on an aspheric element. An air gap is judged
-        within the area the light uses; a wider rim needs a shape of its own.
+        (the elements touch or cross) fails verify. A ``stop_in_glass`` warning
+        says that a free stop stands in the glass next to it, at the beam or at
+        the rim, and leaves the verdict as it is. Centre and edge are checked,
+        not the zones between them on an aspheric element. An air gap is judged at
+        the beam, or at the rim when the lens has one (set_system).
         On a folded lens the checks run as always and ``warnings`` has a
         ``fold`` entry. An element has one size, so on a zoom each position is
         judged with the largest semi-diameter of every surface over all
@@ -8024,7 +9137,8 @@ class DesignSession(LensSession):
             warning names the fields whose factors change the pupil),
             ``vignetted_fraction`` (the share of pupil rays lost per traced
             field) and ``semi_diameters`` (the traced clear semi-diameter in mm
-            per surface). With a position, also ``position`` (``index`` and
+            per surface). With a rim also ``rim`` (``margin_mm`` and ``ratio``).
+            With a position, also ``position`` (``index`` and
             ``name``). A zoom lens with no position answers ``verdict`` (``fail``
             if any position fails, else ``refused`` if any is refused, else
             ``pass``), ``why``, ``positions`` (each with ``index``, ``name`` and
@@ -8045,15 +9159,20 @@ class DesignSession(LensSession):
         with self._exclusive():
             self._get(handle)
             zoom = self._zooms.get(handle)
+            rim = self._rims.get(handle)
             if zoom is None or position is not None:
                 lens, where = self._position(handle, position)
                 if where is None:
-                    result = assess.verify_result(lens)
+                    result = assess.verify_result(lens, rim=rim)
                     result["warnings"] += glass_range_warnings(lens)
                     result["warnings"] += vignetting_warnings(lens)
+                    _tell_rim(result, rim)
                     return result
                 sizes, missing, narrow, beams = self._zoom_sizes(handle)
-                result = assess.verify_result(lens, sizes, beams=beams[where["index"]])
+                result = assess.verify_result(
+                    lens, sizes, beams=beams[where["index"]], rim=rim
+                )
+                _tell_rim(result, rim)
                 result["warnings"] += glass_range_warnings(lens)
                 result["warnings"] += vignetting_warnings(lens)
                 result["position"] = where
@@ -8064,7 +9183,7 @@ class DesignSession(LensSession):
             reports = []
             for index in range(len(zoom.names)):
                 lens, where = self._position(handle, index)
-                report = assess.verify_result(lens, sizes, beams=beams[index])
+                report = assess.verify_result(lens, sizes, beams=beams[index], rim=rim)
                 reports.append({**where, **report})
             verdicts = {report["verdict"] for report in reports}
             failed = [r for r in reports if r["verdict"] != "pass"]
@@ -8085,6 +9204,7 @@ class DesignSession(LensSession):
             result["warnings"] += vignetting_warnings(self._get(handle))
             # each position's own warning is in the list already
             _add_zoom_sizes(result, sizes, missing, [])
+            _tell_rim(result, rim)
             return result
 
     def evaluate(
@@ -8102,11 +9222,13 @@ class DesignSession(LensSession):
         come back once with ``field`` null; ``working_fno`` is traced, on axis at
         the primary wavelength, also once; ``min_edge_glass_mm`` is traced, not
         paraxial, also once: the smallest edge thickness of all glasses, as
-        ``verify_lens`` reads it, the mounting rim not included.
+        ``verify_lens`` reads it: at the beam, or at the rim when the lens has one
+        (set_system).
         ``min_center_glass_mm`` (all glasses), ``min_center_air_mm`` and
-        ``min_edge_air_mm`` (air between two elements, a stop inside summed; the
-        edge at the smaller of their two beams, as ``verify_lens``) come once
-        each; only axis and edge are read, not an air space that is smallest in
+        ``min_edge_air_mm`` (air between two elements, as ``verify_lens``: without
+        a rim a stop inside is summed and the edge is at the smaller of their two
+        beams; with a rim it is at the rim, and a free stop counts as a face) come
+        once each; only axis and edge are read, not an air space that is smallest in
         between.
         ``rms_spot_um`` (all colors),
         ``rms_wfe_waves``, ``rms_wfe_poly_waves``, ``distortion_pct``,
@@ -8149,6 +9271,7 @@ class DesignSession(LensSession):
                 0, and the answer then has ``position`` (``index`` and ``name``).
 
         Returns:
+            ``rim`` (``margin_mm`` and ``ratio``, only for a lens that has one),
             ``system`` (what the metrics were measured against) and ``rows``,
             each with ``metric``, ``field``, ``frequency`` (``mtf_poly`` only),
             ``value``, ``unit``, ``basis``, ``why``, ``code``, ``fix`` and the
@@ -8159,11 +9282,12 @@ class DesignSession(LensSession):
             aiming matters, ``fno`` is asked of a lens with a finite object,
             fields have vignetting factors (a ``vignetting_factors`` warning names
             them), or ``min_edge_glass_mm`` or ``min_edge_air_mm`` brings a
-            ``real_aiming`` or ``zoom_sizes`` one, or with the glass edge an
-            ``edge_rim`` one, as in ``verify_lens``. With either metric a zoom
-            has ``largest_semi_diameters`` too, and its edges are judged with
-            them. The ``basis`` of an unreliable row says so too, and
-            each has one warning. One ``ray_aiming`` warning says when rays
+            ``real_aiming`` or ``zoom_sizes`` one, or with the glass edge, or
+            with a rim either edge, an ``edge_rim`` one, as in ``verify_lens``.
+            When the lens is traced for either metric, a zoom has
+            ``largest_semi_diameters`` too, and its edges are judged with them.
+            The ``basis`` of an unreliable row says so
+            too, and each has one warning. One ``ray_aiming`` warning says when rays
             aimed at the real stop instead of the paraxial pupil
             move a spot, a wavefront, ``working_fno``, a chief-ray angle or the spot
             behind an MTF by more than 5 %, and names what was "Not compared" because
@@ -8181,13 +9305,16 @@ class DesignSession(LensSession):
         """
         with self._exclusive():
             lens, where = self._position(handle, position)
+            rim = self._rims.get(handle)
             traced = None
             if where is not None:
                 names = assess.check_evaluate(lens, metrics, fields, frequencies)[0]
-                if assess.needs_trace(lens, names):
+                if assess.needs_trace(lens, names, rim):
                     traced = self._zoom_sizes(handle)
             if traced is None:
-                result = assess.evaluate_result(lens, metrics, fields, frequencies)
+                result = assess.evaluate_result(
+                    lens, metrics, fields, frequencies, rim=rim
+                )
             else:
                 sizes, missing, narrow, beams = traced
                 result = assess.evaluate_result(
@@ -8197,7 +9324,9 @@ class DesignSession(LensSession):
                     frequencies,
                     sizes,
                     beams=beams[where["index"]],
+                    rim=rim,
                 )
+            _tell_rim(result, rim)
             result["warnings"] += vignetting_warnings(lens)
             if where is not None:
                 result["position"] = where
@@ -8250,10 +9379,16 @@ class DesignSession(LensSession):
         A ``min_edge_glass_mm`` or ``min_edge_air_mm`` row (comparator "ge")
         holds a floor on the edge of every glass, or of the air between every two
         elements, with the numbers of verify_lens's edge checks, which
-        themselves fail only at 0; a mounting rim is not included.
+        themselves fail only at 0. They are read at the beam, or at the rim: the
+        one of the criteria file's ``system`` ("rim": {"margin_mm": 0.5,
+        "ratio": 0.9}, one or both), else the lens's (set_system). With a rim the
+        air row also holds a free stop off the glass next to it. A
+        ``rim_differs`` warning says that the file's rim is not the lens's.
 
         Returns:
-            ``verdict``, ``why``, ``approved`` (whether the criteria were
+            ``rim`` (``margin_mm`` and ``ratio`` of the rim the edges were judged
+            at, only when there is one), ``verdict``, ``why``, ``approved``
+            (whether the criteria were
             approved), ``criteria_sha256``, ``system`` (the system report, in
             the same shape verify_lens returns) and ``rows``, each with
             ``criterion_id``, ``metric``, ``klass``, ``verdict`` (``pass``,
@@ -8287,13 +9422,14 @@ class DesignSession(LensSession):
             lens, where = self._position(handle, position)
             assess.require_stop(lens)
             target, raw = self._resolve_criteria(criteria_path)
+            mount = {"rim": self._rims.get(handle), "handle": handle}
             if where is None:
-                result = assess.grade_result(lens, raw, str(target))
+                result = assess.grade_result(lens, raw, str(target), **mount)
                 result["warnings"] += vignetting_warnings(lens)
                 return result
             sizes, missing, narrow, beams = self._zoom_sizes(handle)
             result = assess.grade_result(
-                lens, raw, str(target), sizes, beams=beams[where["index"]]
+                lens, raw, str(target), sizes, beams=beams[where["index"]], **mount
             )
             result["warnings"] += vignetting_warnings(lens)
             result["position"] = where
@@ -8461,6 +9597,11 @@ class DesignSession(LensSession):
         that is already under its floor is reported as a ``floor_violation``
         warning, and the lens that stands under the handle is checked against
         every floor again.
+        Whether a run is kept is decided at the beam. A kept lens with a mounting
+        rim (set_system) is then checked at the rim, as verify_lens does (one check
+        more, 0.5 to 1.6 s, on a zoom with 4 positions 2.6 to 6.4 s, outside
+        max_seconds): when it fails there, ``why`` says "the lens verifies at the
+        beam, not at the rim" and a ``rim`` warning stands first.
         Everything runs on a copy, so a refusal and a run that is not kept
         both change nothing. A folded lens is refused when floors are not null
         or the merit holds a default merit, a spot, a wavefront or lateral color.
@@ -8477,6 +9618,13 @@ class DesignSession(LensSession):
         the start's. Else the handle keeps its lens. The firm stage is left out
         after a STOP, without budget for it, for a lens that cannot be checked,
         or when it cannot start.
+
+        Second pass. When the run of a plain lens ends converged and budget is
+        left, the same call goes on once by itself from the lens that stands,
+        with each radius optimized as a curvature and every variable scaled by
+        its effect on the merit, and the better lens stands (not inside
+        ramp_aperture, not on a zoom). ``second_pass`` tells what that pass did,
+        also when only the budget was missing.
 
         A run that is kept and changed the lens is saved, unasked, as
         ``trail/<NNN>.json`` under the root: the lens after the run with the call
@@ -8612,11 +9760,12 @@ class DesignSession(LensSession):
                 is for none, and a dict of any of min_center_glass,
                 min_edge_glass, min_center_air and min_edge_air, each greater
                 than 0, REPLACES the defaults.
-                Edge floors use the size of the beam traced through the lens at
-                the start of the run (one trace more for each stage, about 1 s, a
-                few seconds on a wide-angle lens, outside max_seconds). A floor
-                the lens under the handle breaks, at its own beam, is reported
-                as floor_violation.
+                Edge floors hold edges at the beam, also on a lens with a rim
+                (set_system): they use the size of the beam traced through the
+                lens at the start of the run (one trace more for each stage,
+                about 1 s, a few seconds on a wide-angle lens, outside
+                max_seconds). A floor the lens under the handle breaks, at its
+                own beam, is reported as floor_violation.
             maxiter: The budget of residual evaluations, 1 to 100000. A step
                 costs one evaluation per variable and one or more for the trial,
                 so 1000 is about 30 steps at 30 variables. A run can end a
@@ -8625,7 +9774,10 @@ class DesignSession(LensSession):
             max_seconds: Wall-clock budget in seconds, 1 to 300. It is checked
                 after every accepted step, so one long evaluation can still
                 outlast it. In a run of two stages it is the optimizer's time of
-                both together; the checks of the lens come on top.
+                both together; the checks of the lens come on top. It is the
+                budget of both passes too, as maxiter is. On a lens whose steps
+                take long (many surfaces, fields by real image height) the
+                default leaves no time for the second pass: give 300.
             default_merit: null (no default merit) or a dict with ``kind``
                 ("spot" or "wavefront") and the optional ``rings`` (1 to 10,
                 default 3), ``arms`` (3 to 36, default 6) and ``weight``
@@ -8653,11 +9805,11 @@ class DesignSession(LensSession):
             ``gain_pct``, ``stop_reason`` (``time_budget``,
             ``max_iter``, ``converged``, ``no_progress``, ``infeasible``,
             ``cancelled`` or ``stopped``. "converged" with floors you gave need
-            not be the end: call again while the run is kept and quality_after
-            still falls), ``budget_reached``,
+            not be the end, also after the second pass: call again while the run
+            is kept and quality_after still falls), ``budget_reached``,
             ``iterations``, ``evaluations`` (what the call used of
-            ``maxiter``, over all its stages; after a STOP up to the last
-            accepted step; null when not known), ``run_time_s``,
+            ``maxiter``, over all passes, stages and measuring; after a STOP up
+            to the last accepted step; null when not known), ``run_time_s``,
             ``optimizer_message``, ``floors`` (the floors applied, or null),
             ``warnings`` (among them ``spot_rows``, see ``operands``,
             ``spot_pattern``,
@@ -8670,18 +9822,30 @@ class DesignSession(LensSession):
             ``air_crossed`` for a run thrown away because an air gap closed,
             ``lateral_color`` when a kept run, outside ramp_aperture, made the
             chief ray's colors spread further apart at the image,
-            ``quality_worse``, ``real_aiming`` when the kept lens's edges and air
-            gaps could be judged with the paraxial beam only, and ``focal_length``
-            when a kept run, outside ramp_aperture, moved the focal length with no
-            f1 or f2 row to set it), ``restored`` (true when the handle kept its old
-            lens)
+            ``quality_worse``, ``stop_in_glass`` for the free stop of a kept
+            lens, at the beam, or at the rim when the lens has one,
+            ``real_aiming`` when the kept lens's edges and air
+            gaps could be judged with the paraxial beam only, and
+            ``focal_length`` when a kept run, outside ramp_aperture, moved the
+            focal length with no f1 or f2 row to set it), ``restored`` (true
+            when the handle kept its old lens)
             and ``readback`` (the surfaces re-read from the stored lens), and
             ``trail``, the run's file ("trail/007.json") or null; a
             ``trail_not_saved`` warning says when a kept run could not be
             written.
 
-            A run of two stages also has ``stages``, one or two entries with
-            ``floors`` ("light" or "firm"), ``kept`` (by the stage's own run),
+            ``second_pass``: null, or an object with ``kept`` (its lens stands),
+            ``why``, ``stop_reason``, ``iterations``, ``evaluations``,
+            ``quality_before`` and ``quality_after`` of that pass alone. The
+            other keys speak of the whole call, so ``merit_before`` and
+            ``merit_after`` are the two qualities also when the second pass
+            stands. Its lens may end a little short of a floor you gave
+            (``floor_violation``): run optimize again from here, which brings
+            your floors back.
+
+            A run of two stages also has ``stages``, up to four entries with
+            ``pass`` (1 or 2), ``floors`` ("light" or "firm"), ``kept`` (by the
+            stage's own run),
             ``stop_reason``, ``iterations`` and ``quality_after`` (of what the
             stage reached, kept or not). Its ``merit_before`` and ``merit_after``
             are ``quality_before`` and ``quality_after``, because the stages
@@ -8721,7 +9885,8 @@ class DesignSession(LensSession):
             ``status`` pass, fail or — ``stop_free`` only — warn), ``floors``,
             ``warnings`` and ``readback`` (the session's lens, unchanged).
 
-            A zoom: the keys of a real run, ``floors`` those applied, or null,
+            A zoom: the keys of a real run (``second_pass`` is null), ``floors``
+            those applied, or null,
             and ``readback`` of position 0, and ``positions``, one per position
             with ``index``, ``name``, ``efl_before``, ``efl_after``,
             ``merit_before``, ``merit_after``, ``gaps_before`` and
@@ -8729,7 +9894,8 @@ class DesignSession(LensSession):
             positions add up to ``merit_before`` and ``merit_after``. The
             ``_after`` values are what the run reached, also when it was not
             kept; null when the optimizer raised or a value cannot be read.
-            ``warnings`` are, in order: ``zoom_run``; ``floor_heights_stale``
+            ``warnings`` are, in order: an optional ``rim``; ``zoom_run``;
+            ``floor_heights_stale``
             when the beam was not traced at every position; ``spot_rows`` as for
             ``operands``; ``spot_pattern``; ``floor_start``, ``floor_left_out``, then
             ``floor_violation`` and ``floor_check_failed``; ``run_stopped`` or
@@ -8808,7 +9974,7 @@ class DesignSession(LensSession):
                     f"max_seconds must be from {_MAX_SECONDS_RANGE[0]} to "
                     f"{_MAX_SECONDS_RANGE[1]}, got {max_seconds}.",
                 )
-            outside = design_verify.scope_refusal(original)
+            outside = design_verify.scope_refusal(original, rim=self._rims.get(handle))
             if outside is not None:
                 raise refuse(
                     Refusal.UNSUPPORTED_SYSTEM,
@@ -8864,11 +10030,8 @@ class DesignSession(LensSession):
                 judge_start=staged and not dry_run,
             )
             lens, problem = build.lens, build.problem
-            applied, added, groups = build.applied, build.added, build.groups
-            floor_warnings, stale = build.floor_warnings, build.stale
-            start_notes, edge_floors = build.start_notes, build.edge_floors
-            start_heights = build.start_heights
-            total = len(lens.surfaces)
+            applied, added = build.applied, build.added
+            stale, start_notes = build.stale, build.start_notes
             if dry_run:
                 # A dry run builds everything, reports the gates, and stores
                 # nothing: the optimizer is never reached.
@@ -8888,7 +10051,7 @@ class DesignSession(LensSession):
                     "warnings": [
                         *stale,
                         *start_notes,
-                        *floor_warnings,
+                        *build.floor_warnings,
                         *dry_stop_warns,
                     ],
                     "readback": dry_readback,
@@ -8905,99 +10068,96 @@ class DesignSession(LensSession):
             moved = _starts_outside_bounds(problem)
 
             made: _Staged | None = None
-            if staged:
-                held: list[_Staged] = []
+            # the joined pass of two, and the answer's second_pass
+            done: _Pass | None = None
+            second_pass: dict[str, Any] | None = None
 
-                def run_stages(token, observers):
-                    held.append(
-                        self._run_stages(
+            def run_pass(token, observers):
+                nonlocal made, done, second_pass
+                seen = None if observers is None else list(observers)
+                outcome, made = self._run_pass(
+                    handle,
+                    original,
+                    build,
+                    rows,
+                    ops,
+                    merit,
+                    asked,
+                    patterns,
+                    maxiter=steps,
+                    max_seconds=seconds,
+                    moved=moved,
+                    weight=firm,
+                    token=token,
+                    seen=seen,
+                )
+                budget = None
+                if self._watch_ramp is None:
+                    budget = _second_budget(
+                        outcome,
+                        len(problem.variables),
+                        staged,
+                        steps,
+                        seconds,
+                    )
+                if isinstance(budget, dict):
+                    second_pass = budget
+                elif budget is not None:
+                    done = _judge_pass(original, build, outcome, made, rows, moved)
+                    if token is not None and token.cancelled:
+                        done = _join(done, None, True)
+                    else:
+                        second = self._second_pass(
                             handle,
                             original,
-                            build,
+                            done,
                             rows,
                             ops,
                             merit,
                             asked,
                             patterns,
+                            budget=budget,
+                            weights=(light, firm),
                             maxiter=steps,
                             max_seconds=seconds,
-                            moved=moved,
-                            weight=firm,
                             token=token,
-                            observers=observers,
+                            seen=seen,
                         )
-                    )
-                    return held[0].outcome
+                        second_pass = _second_object(done, second)
+                        done = _join(done, second)
+                    outcome = done.outcome
+                # no run follows: what is still owed is said now
+                if seen is not None:
+                    seen[-1].say_check()
+                return outcome
 
-                outcome = self._watched_run(
-                    handle,
-                    problem,
-                    lens,
-                    rows,
-                    merit,
-                    run_stages,
-                    observe={
-                        "merit": lambda: _merit_without(problem, added),
-                        "firm": (added, firm),
-                    },
-                )
-                made = held[0]
-                moved = made.moved
-                lens = original if made.lens is None else made.lens
-            else:
-                outcome = self._watched_run(
-                    handle,
-                    problem,
-                    lens,
-                    rows,
-                    merit,
-                    lambda token, observers: optimize_and_verify(
-                        problem,
-                        lens,
-                        "dls",
-                        maxiter=steps,
-                        max_seconds=seconds,
-                        cancel_token=token,
-                        observers=observers,
-                        quality=lambda: _merit_without(problem, added),
-                    ),
-                )
+            observe = None
+            if staged:
+                observe = {
+                    "merit": lambda: _merit_without(problem, added),
+                    "firm": (added, firm),
+                }
+            outcome = self._watched_run(
+                handle,
+                problem,
+                lens,
+                rows,
+                merit,
+                run_pass,
+                observe=observe,
+            )
+            if done is None:
+                judged = _judge_pass(original, build, outcome, made, rows, moved)
+                done = _join(judged, None, False)
+            outcome, lens, moved = done.outcome, done.lens, done.moved
+            build = done.build
+            applied, stale = build.applied, build.stale
+            start_notes = build.start_notes
             # The read-back and the stop warning come from the lens that
             # will stand under the handle (the copy on a pass, the session's
             # own otherwise), taken before the handle is replaced and inside
             # the guard: a raise there is an [optic_refused] refusal and the
             # handle keeps its lens.
-            if outcome.verdict == "pass" and lens is not original:
-                _clear_flat_conics(lens, rows)
-            if made is not None:
-                floor_warnings = made.warnings
-                if edge_floors and made.lens is not None:
-                    _store_heights(lens)
-            elif applied is not None:
-                if outcome.restore_incomplete:
-                    # the copy is not the lens under the handle
-                    floor_warnings.append(
-                        "floor_check_failed: the floors of the lens under the "
-                        "handle were not checked (restore incomplete)"
-                    )
-                else:
-                    if edge_floors:
-                        # a kept run is judged at the sizes of its check, else at
-                        # the floor heights of the start: the run may have replaced
-                        # them
-                        sizes = outcome.sizes or {}
-                        for k in range(1, total - 1):
-                            height = sizes.get(k, start_heights[k])
-                            lens.surfaces[k].set_semi_aperture(height)
-                    # Replaces the warnings of the start: the lens that stands,
-                    # the result or the restored copy, is judged.
-                    floor_warnings = _floor_result_warnings(
-                        groups, None, outcome.verdict != "pass"
-                    )
-                    if edge_floors and outcome.verdict == "pass":
-                        # the kept lens carries derived paraxial heights; a
-                        # failure is not said, as nothing of this run reads them
-                        _store_heights(lens)
             stored = lens if outcome.verdict == "pass" else original
             with _fail_as("the optimization result could not be read back"):
                 readback = _state(stored)
@@ -9005,22 +10165,30 @@ class DesignSession(LensSession):
             warns = [
                 *stale,
                 *start_notes,
-                *floor_warnings,
+                *done.warnings,
                 *_air_crossed_warnings(outcome, applied),
-                *(_stopped_warnings(outcome) if self._watch_ramp is None else []),
                 *(
-                    _no_step_warnings(outcome, moved)
+                    _stopped_warnings(outcome, done.lost_steps)
+                    if self._watch_ramp is None
+                    else []
+                ),
+                *(
+                    _no_step_warnings(outcome, moved, done.lost_steps)
                     if self._watch_ramp is None
                     else []
                 ),
                 *outcome.warnings,
                 *stop_warns,
             ]
-            if made is not None:
+            if done.stages is not None:
                 # the two stages can say one text each
                 warns = list(dict.fromkeys(warns))
+            unsound = False
             if outcome.verdict == "pass":
                 self._lenses[handle] = lens
+                # a ramp is checked once, after its last step
+                if self._watch_ramp is None:
+                    unsound = self._judge_at_rim(handle, warns, applied)
                 # A ramp hands on its steps' warnings; its steps are not read.
                 if self._watch_ramp is None and folded is None:
                     note = _color_growth_warning(original, lens)
@@ -9043,9 +10211,22 @@ class DesignSession(LensSession):
                 if note is not None:
                     warns.append(note)
             aiming = original.ray_tracer.ray_aiming_config["mode"]
-            answer = _optimize_answer(handle, outcome, applied, warns, readback, aiming)
-            if made is not None:
-                answer["stages"] = made.stages
+            answer = _optimize_answer(
+                handle,
+                outcome,
+                applied,
+                warns,
+                readback,
+                aiming,
+                done.lost_steps,
+            )
+            if done.stages is not None:
+                answer["stages"] = done.stages
+            if unsound:
+                _say_at_beam(answer)
+                if second_pass is not None and second_pass["kept"]:
+                    _say_at_beam(second_pass)
+            answer["second_pass"] = second_pass
             answer["trail"] = None
             # the attempts inside a ramp are not saved: the ramp saves its own
             if self._watch_ramp is None and _changed_the_lens(outcome, moved):
@@ -9061,6 +10242,7 @@ class DesignSession(LensSession):
                     ops=ops,
                     maxiter=steps,
                     notes=notes,
+                    rim=self._rims.get(handle),
                 )
                 warns.extend(said)
             # nobody reads it in the steps of a ramp
@@ -9087,6 +10269,8 @@ class DesignSession(LensSession):
         weight: float | None = None,
         color_rows: list[tuple[float, float, float, str, float]] | None = None,
         judge_start: bool = False,
+        curvature: bool = False,
+        held: dict[str, float] | None = None,
     ) -> _OptimizeBuild:
         """Build the problem of one optimization of a plain lens, on a copy.
 
@@ -9105,6 +10289,10 @@ class DesignSession(LensSession):
                 earlier build holds them, or None to make them for this lens.
             judge_start: Judge the floors on the start lens, before the run's
                 heights take the place of the heights they start at.
+            curvature: Whether a radius variable is optimized as its curvature
+                (see ``_add_variable``).
+            held: The default floors an earlier build applied; with ``"default"``
+                floors they are taken as they are, not made or capped again.
 
         Returns:
             The problem, its copy of the lens, its floors and the warnings of
@@ -9129,7 +10317,7 @@ class DesignSession(LensSession):
                 free_gaps.add(row["surface"] % total)
             else:
                 curved_gaps.add(row["surface"] % total)
-            _add_variable(problem, lens, row)
+            _add_variable(problem, lens, row, curvature)
         with _fail_as("the operands were refused"):
             for op in ops:
                 _add_operand(problem, lens, op)
@@ -9155,7 +10343,7 @@ class DesignSession(LensSession):
             for b in problem.residual_blocks
             if isinstance(b, LateralColorBlock)
         ]
-        start_floors: tuple[list[str], float] | None = None
+        start_floors: tuple[list[str], float, _Short | None] | None = None
         applied: dict[str, float] | None = None
         added: list[Any] = []
         groups: list[_FloorRows] = []
@@ -9173,7 +10361,9 @@ class DesignSession(LensSession):
 
         edge_floors = False
         if asked is not None:
-            if asked == "default":
+            if asked == "default" and held is not None:
+                applied = held
+            elif asked == "default":
                 with _fail_as(
                     "the default floors need the lens's focal length",
                     fix="give the lens power first, or pass floors yourself",
@@ -9221,13 +10411,15 @@ class DesignSession(LensSession):
                 )
                 groups = [_FloorRows(lens, added, free_gaps, curved_gaps)]
                 if judge_start:
-                    shortfalls: list[float] = []
+                    shortfalls: list[_Short] = []
                     notes = _floor_result_warnings(groups, shortfalls, True)
-                    start_floors = notes, max(shortfalls, default=0.0)
+                    worst = _worst(shortfalls)
+                    share = 0.0 if worst is None else worst.share
+                    start_floors = notes, share, worst
                 if edge_floors:
                     # before any row is read
                     _release_heights(lens)
-                if capped:
+                if capped and held is None:
                     applied = _capped_floors(groups, applied)
                 # the dummy/untouched-row filter reads indices and evaluates
                 # operand values on the dropped rows
@@ -9263,6 +10455,190 @@ class DesignSession(LensSession):
             start_floors=start_floors,
         )
 
+    def _make_run(
+        self,
+        build: _OptimizeBuild,
+        maxiter: int,
+        max_seconds: float,
+        token: CancelToken | None,
+        seen: list[_StepObserver] | None,
+        *,
+        later: bool = False,
+        image_only: bool = False,
+        check: Callable[[Any, int], bool] | None = None,
+        spent: _Spent | None = None,
+    ) -> OptimizeOutcome | None:
+        """Make one run of ``optimize``, its variables scaled first in a second pass.
+
+        Args:
+            build: The build of the run, its start already checked.
+            maxiter: The evaluations of the run, the measuring with them.
+            max_seconds: Its seconds, the measuring with them.
+            token: The cancel token of the call, or None.
+            seen: The observers of the call's runs so far, or None without a
+                window; a later run adds its own.
+            later: Whether this is not the call's first run.
+            image_only: Whether a later run's steps show the image part of the
+                merit, not all of it.
+            check: Called with the optimizer's result and the evaluations of the
+                measuring; says whether no run can follow. None keeps what the
+                observer says by itself.
+            spent: The account of a second pass, or None in the first: the
+                variables are then not scaled.
+
+        Returns:
+            The outcome, the measuring added to its counts, or None when the
+            measuring left no run to make (``spent.short`` says why).
+        """
+        count, took = 0, 0.0
+        if spent is not None:
+            started = time.monotonic()
+            try:
+                count, stopped = scale_by_effect(build.problem, [build.lens], token)
+            except Exception:
+                spent.known = False
+                spent.seconds += time.monotonic() - started
+                raise
+            took = time.monotonic() - started
+            maxiter -= count
+            max_seconds -= took
+            short = None
+            if stopped or (token is not None and token.cancelled):
+                short = "cancelled"
+            elif max_seconds < _MAX_SECONDS_RANGE[0]:
+                short = "time_budget"
+            elif maxiter < len(build.problem.variables) + 2:
+                short = "max_iter"
+            if short is not None:
+                spent.evaluations += count
+                spent.seconds += took
+                spent.short = short
+                return None
+        watching = None
+        if seen is not None:
+            if later:
+                merit = None
+                if image_only:
+
+                    def merit() -> float:
+                        return _merit_without(build.problem, build.added)
+
+                seen.append(seen[-1].following(build.problem, build.lens, merit))
+            observer = seen[-1]
+            if check is not None and observer.check:
+                observer.check = lambda result: check(result, count)
+            watching = [observer]
+        try:
+            outcome = optimize_and_verify(
+                build.problem,
+                build.lens,
+                "dls",
+                maxiter=maxiter,
+                max_seconds=max_seconds,
+                cancel_token=token,
+                observers=watching,
+                quality=lambda: _merit_without(build.problem, build.added),
+            )
+        except Exception:
+            if spent is not None:
+                spent.known = False
+                spent.seconds += took
+            raise
+        if spent is None:
+            return outcome
+        used, seconds = outcome.evaluations, outcome.run_time_s
+        return replace(
+            outcome,
+            evaluations=None if used is None else used + count,
+            run_time_s=took if seconds is None else seconds + took,
+        )
+
+    def _run_pass(
+        self,
+        handle: str,
+        original: Optic,
+        build: _OptimizeBuild,
+        rows: list[dict[str, Any]],
+        ops: list[dict[str, Any]],
+        merit: dict[str, Any] | None,
+        asked: str | dict[str, float] | None,
+        patterns: Sequence[str],
+        *,
+        maxiter: int,
+        max_seconds: float,
+        moved: bool,
+        weight: float | None,
+        token: CancelToken | None,
+        seen: list[_StepObserver] | None,
+        spent: _Spent | None = None,
+    ) -> tuple[OptimizeOutcome | None, _Staged | None]:
+        """Make the run of one pass of ``optimize``: one run, or light and firm.
+
+        It does not open or close the window's run.
+
+        Args:
+            handle: The handle the run is for.
+            original: The lens under the handle; it is not changed.
+            build: The build of the pass, its start already checked.
+            rows: The variables, as ``_opt_variables`` returned them.
+            ops: The operands, as ``_spot_patterns`` returned them.
+            merit: The default merit's settings, or None.
+            asked: The floors, as ``_opt_floors_arg`` returned them.
+            patterns: The ``spot_pattern`` warnings.
+            maxiter: The evaluations of the pass.
+            max_seconds: The optimizer's seconds of the pass.
+            moved: Whether the run starts outside its bounds.
+            weight: The weight of the floor rows of the firm stage, or None for
+                one run. It is given only when the caller gave floors as a dict
+                together with a default merit, and the build judged the start
+                (``judge_start``): the stages read all three.
+            token: The cancel token of the run, or None.
+            seen: The observers of the call's runs so far, or None.
+            spent: The account of a second pass, or None for the first pass.
+
+        Returns:
+            The outcome, and what the two stages came to, or None for one run.
+            Both are None when a second pass could not start its first run.
+        """
+        if weight is None:
+            needed = 2 * len(build.problem.variables) + 3
+            check = None
+            if spent is None:
+
+                def check(result: Any, measured: int) -> bool:
+                    stopped = token is not None and token.cancelled
+                    return stopped or _ends_the_call(result, maxiter, needed)
+
+            outcome = self._make_run(
+                build,
+                maxiter,
+                max_seconds,
+                token,
+                seen,
+                later=spent is not None,
+                check=check,
+                spent=spent,
+            )
+            return outcome, None
+        made = self._run_stages(
+            handle,
+            original,
+            build,
+            rows,
+            ops,
+            merit,
+            asked,
+            patterns,
+            maxiter=maxiter,
+            max_seconds=max_seconds,
+            moved=moved,
+            weight=weight,
+            token=token,
+            seen=seen,
+            spent=spent,
+        )
+        return (None, None) if made is None else (made.outcome, made)
+
     def _run_stages(
         self,
         handle: str,
@@ -9279,8 +10655,9 @@ class DesignSession(LensSession):
         moved: bool,
         weight: float,
         token: CancelToken | None,
-        observers: list[_StepObserver] | None,
-    ) -> _Staged:
+        seen: list[_StepObserver] | None,
+        spent: _Spent | None = None,
+    ) -> _Staged | None:
         """Run the floors lightly, then firmly, and choose the lens that stands.
 
         Only the light stage can refuse the call; what goes wrong later leaves
@@ -9296,52 +10673,59 @@ class DesignSession(LensSession):
             merit: The default merit's settings.
             asked: The floors the caller gave.
             patterns: The ``spot_pattern`` warnings.
-            maxiter: The evaluations of the whole call.
-            max_seconds: The optimizer's seconds of the whole call.
+            maxiter: The evaluations of the pass.
+            max_seconds: The optimizer's seconds of the pass.
             moved: Whether the light stage starts outside its bounds.
             weight: The weight of the floor rows of the firm stage.
             token: The cancel token of the run, or None.
-            observers: The observers of the light stage, or None.
+            seen: The observers of the call's runs so far, or None.
+            spent: The account of a second pass, or None for the first pass.
+
+        Returns:
+            What the stages came to, or None when a second pass could not start
+            its light stage.
         """
 
         def cancelled() -> bool:
             return token is not None and token.cancelled
 
-        def run(build, evaluations, budget, watching) -> OptimizeOutcome:
-            return optimize_and_verify(
-                build.problem,
-                build.lens,
-                "dls",
-                maxiter=evaluations,
-                max_seconds=budget,
-                cancel_token=token,
-                observers=watching,
-                quality=lambda: _merit_without(build.problem, build.added),
-            )
-
         variables = len(first.problem.variables)
+        # for one stage of a second pass: the measuring, and one step
+        needed = 2 * variables + 3
         started = time.monotonic()
         decided: list[tuple[int, float] | None] = []
+        share = max(1, int(_LIGHT_SHARE * maxiter))
 
-        def left_out_after(result: Any) -> bool:
+        def left_out_after(result: Any, measured: int) -> bool:
             # "check" at the end of the light stage only when no stage follows:
             # the firm stage's budget is decided here, once, for both
             used = getattr(result, "n_evals", None)
             if not isinstance(used, numbers.Integral) or isinstance(used, bool):
                 used = None
-            since = observers[0].started
-            spent = time.monotonic() - (started if since is None else since)
-            decided.append(_firm_budget(maxiter, max_seconds, used, spent, variables))
+            since = seen[0].started
+            spent_s = time.monotonic() - (started if since is None else since)
+            decided.append(_firm_budget(maxiter, max_seconds, used, spent_s, variables))
             return cancelled() or decided[0] is None
 
-        if observers is not None:
-            observers[0].check = left_out_after
-        light = run(
+        def too_few_after(result: Any, measured: int) -> bool:
+            # a second pass: the time of a run is known only from its outcome
+            return cancelled() or _too_few_left(result, maxiter - measured, needed)
+
+        if spent is not None:
+            share = min(share, maxiter - needed)
+        light = self._make_run(
             first,
-            max(1, int(_LIGHT_SHARE * maxiter)),
+            share,
             _LIGHT_SHARE * max_seconds,
-            observers,
+            token,
+            seen,
+            later=spent is not None,
+            image_only=True,
+            check=left_out_after if spent is None else too_few_after,
+            spent=spent,
         )
+        if light is None:
+            return None
         judged = {}
         if light.verdict == "pass":
             judged["light"] = _judge_floors(first, light)
@@ -9351,19 +10735,20 @@ class DesignSession(LensSession):
         left_out: str | None = None
         if decided:
             budget = decided[0]
-        else:  # no observer, or its end was not reached
+        else:  # a second pass, no observer, or its end was not reached
             budget = _firm_budget(
-                maxiter, max_seconds, light.evaluations, light.run_time_s, variables
+                maxiter,
+                max_seconds,
+                light.evaluations,
+                light.run_time_s,
+                variables,
+                None if spent is None else needed,
             )
         if light.stop_reason == "cancelled" or cancelled():
             left_out = "stopped"
         elif light.verdict == "refused":
             # out of scope, which no variable can change
             left_out = "the lens cannot be checked"
-            # "check" was not said when the light stage ended for a stage to come
-            if observers is not None and not (decided and decided[0] is None):
-                observers[0].check = True
-                observers[0].on_end(None, None)
         elif budget is None:
             left_out = "no budget left"
         else:
@@ -9377,29 +10762,40 @@ class DesignSession(LensSession):
                     patterns=patterns,
                     weight=weight,
                     color_rows=first.color_rows,
+                    curvature=spent is not None,
                 )
                 _check_start(second.problem)
                 outside = _starts_outside_bounds(second.problem)
+                check = None
+                if spent is None:
+                    used = light.evaluations
+
+                    def check(result: Any, measured: int) -> bool:
+                        return (
+                            cancelled()
+                            or used is None
+                            or _ends_the_call(result, maxiter - used, 2 * needed)
+                        )
+
                 if cancelled():
                     left_out = "stopped"
                 else:
-                    watching = None
-                    if observers is not None:
-                        watching = [
-                            _StepObserver(
-                                self._watch,
-                                second.problem,
-                                second.lens,
-                                handle,
-                                check=True,
-                                offset=observers[0].iterations,
-                                merit=lambda: _merit_without(
-                                    second.problem, second.added
-                                ),
-                            )
-                        ]
-                    firm = run(second, *budget, watching)
-                    if firm.verdict == "pass":
+                    firm = self._make_run(
+                        second,
+                        *budget,
+                        token,
+                        seen,
+                        later=True,
+                        image_only=True,
+                        check=check,
+                        spent=spent,
+                    )
+                    if firm is None:
+                        short = spent.short
+                        left_out = (
+                            "stopped" if short == "cancelled" else "no budget left"
+                        )
+                    elif firm.verdict == "pass":
                         judged["firm"] = _judge_floors(second, firm)
             except Exception as exc:  # noqa: BLE001 - the light stage has run
                 text = str(exc)
@@ -9415,6 +10811,130 @@ class DesignSession(LensSession):
             (moved, outside),
             cancelled(),
             judged,
+        )
+
+    def _second_pass(
+        self,
+        handle: str,
+        original: Optic,
+        first: _Pass,
+        rows: list[dict[str, Any]],
+        ops: list[dict[str, Any]],
+        merit: dict[str, Any] | None,
+        asked: str | dict[str, float] | None,
+        patterns: Sequence[str],
+        *,
+        budget: tuple[int, float],
+        weights: tuple[float | None, float | None],
+        maxiter: int,
+        max_seconds: float,
+        token: CancelToken | None,
+        seen: list[_StepObserver] | None,
+    ) -> _Second:
+        """Optimize once more from the lens that stands, radii as curvatures.
+
+        It never raises: a lens the first pass kept is not lost.
+
+        Args:
+            handle: The handle the call is for.
+            original: The lens under the handle; it is not changed.
+            first: The first pass, judged.
+            rows: The variables, as ``_opt_variables`` returned them.
+            ops: The operands, as ``_spot_patterns`` returned them.
+            merit: The default merit's settings, or None.
+            asked: The floors, as ``_opt_floors_arg`` returned them.
+            patterns: The ``spot_pattern`` warnings.
+            budget: The evaluations and seconds the first pass left.
+            weights: The floor weight of the first run, and that of the firm
+                stage, or None for one run.
+            maxiter: The evaluations of the whole call.
+            max_seconds: The optimizer's seconds of the whole call.
+            token: The cancel token of the call, or None.
+            seen: The observers of the call's runs so far, or None.
+
+        Returns:
+            What the pass came to.
+        """
+        given = isinstance(asked, dict)
+        kept = first.outcome.verdict == "pass"
+        light, firm = weights
+        spent = _Spent()
+        try:
+            start = first.lens if kept else original
+            build = self._build_optimize(
+                start,
+                rows,
+                ops,
+                merit,
+                asked,
+                patterns=patterns,
+                weight=light,
+                color_rows=first.build.color_rows,
+                judge_start=firm is not None,
+                curvature=True,
+                held=first.build.applied if asked == "default" else None,
+            )
+            _check_start(build.problem)
+            moved = _starts_outside_bounds(build.problem)
+            outcome, made = self._run_pass(
+                handle,
+                start,
+                build,
+                rows,
+                ops,
+                merit,
+                asked,
+                patterns,
+                maxiter=budget[0],
+                max_seconds=budget[1],
+                moved=moved,
+                weight=firm,
+                token=token,
+                seen=seen,
+                spent=spent,
+            )
+            done = None
+            if outcome is not None:
+                done = _judge_pass(
+                    start, build, outcome, made, rows, moved, curvature=True
+                )
+        except Exception as exc:  # noqa: BLE001 - the first pass has its lens
+            text = str(exc)
+            if not _is_refusal_text(text):
+                text = f"{type(exc).__name__}: {text}"
+            return _Second(
+                done=None,
+                evaluations=None,
+                seconds=spent.seconds or None,
+                stop_reason=None,
+                why=f"it could not start: {text}",
+                given=given,
+            )
+        if done is None:
+            stop_reason, seconds = spent.short, spent.seconds
+            evaluations = spent.evaluations
+            if stop_reason == "cancelled":
+                why = "stopped"
+            else:
+                why = _with_advice(
+                    "the budget ended while the variables were measured",
+                    _second_advice(kept, stop_reason, maxiter, max_seconds),
+                )
+        else:
+            stop_reason, why = done.outcome.stop_reason, ""
+            evaluations = done.outcome.evaluations
+            if evaluations is not None:
+                evaluations += spent.evaluations
+            seconds = done.outcome.run_time_s
+            if spent.seconds:
+                seconds = spent.seconds + (seconds or 0.0)
+        return _Second(
+            done=done,
+            evaluations=evaluations if spent.known else None,
+            seconds=seconds,
+            stop_reason=stop_reason,
+            why=why,
+            given=given,
         )
 
     def _watched_run(
@@ -9464,7 +10984,6 @@ class DesignSession(LensSession):
             token, watch_handle = ramp
         elif self._watch_owner:
             token = _new_cancel_token()
-            self._watch.arm(token)
         observers: list[_StepObserver] | None = None
         if token is not None:
             observers = [
@@ -9478,6 +10997,9 @@ class DesignSession(LensSession):
                     **(observe or {}),
                 )
             ]
+        if ramp is None and token is not None:
+            # armed last: nothing can fail between here and the try
+            self._watch.arm(token)
         outcome = None
         try:
             if ramp is None and token is not None:
@@ -9822,9 +11344,12 @@ class DesignSession(LensSession):
                 _maybe_finite(outcome.quality_before),
                 _maybe_finite(outcome.quality_after),
             )
+        unsound = kept and self._judge_at_rim(handle, warns, applied)
         warns += [note for note in (color, quality, focal) if note is not None]
         aiming = original.ray_tracer.ray_aiming_config["mode"]
         answer = _optimize_answer(handle, outcome, applied, warns, readback, aiming)
+        if unsound:
+            _say_at_beam(answer)
         answer["positions"] = [
             {
                 "index": index,
@@ -9837,6 +11362,7 @@ class DesignSession(LensSession):
             }
             for index, name in enumerate(zoom.names)
         ]
+        answer["second_pass"] = None
         answer["trail"] = None
         if _changed_the_lens(outcome, moved):
             answer["trail"], said = self._save_run(
@@ -9847,6 +11373,7 @@ class DesignSession(LensSession):
                 maxiter=maxiter,
                 notes=["zoom"],
                 zoom=table,
+                rim=self._rims.get(handle),
             )
             warns.extend(said)
         answer["merit_now"] = _merit_now(
@@ -9883,7 +11410,9 @@ class DesignSession(LensSession):
         step falls under ``min_step`` the ramp stops at the aperture it could
         reach, which it reports as ``ceiling``. The lens under ``handle`` is
         replaced once, at the end, by the design of the last accepted step; a
-        ramp that accepts nothing leaves the lens exactly as it was.
+        ramp that accepts nothing leaves the lens exactly as it was. With a
+        mounting rim (set_system) the kept lens is then checked at the rim, once:
+        when it fails there, a ``rim`` warning stands first in ``warnings``.
 
         A ramp that accepted an aperture is saved, unasked, as one file,
         ``trail/<NNN>.json`` under the root: the lens it kept with the call and
@@ -9948,10 +11477,10 @@ class DesignSession(LensSession):
             ``iterations``, ``stop_reason`` and ``why``; on a refused attempt
             ``merit_before``, ``merit_after``, ``iterations`` and
             ``stop_reason`` are null and ``why`` holds the refusal text),
-            ``run_time_s``, ``warnings`` (``spot_rows`` and ``floor_start`` of the
-            starting lens first, also when no step was accepted, with ``spot_pattern``
-            between them when given; then the warnings of the last accepted attempt's
-            run; then
+            ``run_time_s``, ``warnings`` (an optional ``rim`` first, then
+            ``spot_rows`` and ``floor_start`` of the starting lens, also when no
+            step was accepted, with ``spot_pattern`` between them when given;
+            then the warnings of the last accepted attempt's run; then
             ``lateral_color``, when
             the ramp made the chief ray's colors spread further apart at the image;
             last ``focal_length``, when the ramp moved the focal length with no f1
@@ -10065,6 +11594,7 @@ class DesignSession(LensSession):
             stop_reason: str | None = None
             steps: list[dict[str, Any]] = []
             warns: list[Any] = []
+            kept_floors: dict[str, float] | None = None
             # "default" floors stay full and heavy for the dry run and each step.
             self._full_floors = True
             try:
@@ -10146,6 +11676,7 @@ class DesignSession(LensSession):
                         _update_paraxial(trial, said)
                         attempts += 1
                         self._lenses[_RAMP_KEY] = trial
+                        self._set_rim(_RAMP_KEY, self._rims.get(handle))
                         refusal: str | None = None
                         outcome: dict[str, Any] | None = None
                         try:
@@ -10167,6 +11698,7 @@ class DesignSession(LensSession):
                             # The lens optimize left under the key is the accepted
                             # design on a pass; the key never outlives the attempt.
                             stored = self._lenses.pop(_RAMP_KEY, None)
+                            self._rims.pop(_RAMP_KEY, None)
                         if refusal is not None:
                             verified = False
                             steps.append(
@@ -10213,6 +11745,7 @@ class DesignSession(LensSession):
                                 accepted = stored
                                 current = nxt
                                 warns = [*said, *outcome["warnings"]]
+                                kept_floors = outcome["floors"]
                                 moved = True
                         # The stop reasons in this order: the
                         # target, then the STOP the person watching pressed, then a
@@ -10248,6 +11781,7 @@ class DesignSession(LensSession):
                 warns = [*start_notes, *warns]
                 if moved:
                     self._lenses[handle] = accepted
+                    self._judge_at_rim(handle, warns, kept_floors)
                     # once for the whole walk; the steps say nothing
                     # No color spread on a fold. The preflight has refused a folded
                     # lens with floors or a default merit, so only rows alone ask.
@@ -10307,6 +11841,7 @@ class DesignSession(LensSession):
                         ops=file_ops,
                         maxiter=maxiter,
                         notes=notes,
+                        rim=self._rims.get(handle),
                     )
                     warns.extend(said)
                 return answer
@@ -10487,7 +12022,7 @@ class DesignSession(LensSession):
                 folder = candidate_target.parent
                 fd, temp = tempfile.mkstemp(dir=folder, suffix=".tmp")
                 os.close(fd)
-                save_optiland_file(lens, temp)
+                save_optiland_file(_written(lens, self._rims.get(handle)), temp)
                 sha256 = hashlib.sha256(Path(temp).read_bytes()).hexdigest()
                 os.replace(temp, candidate_target)
                 temp = None
@@ -10951,7 +12486,8 @@ class DesignSession(LensSession):
             unchanged: a ``links_fixed`` warning names them.
             A ``glass_range`` warning names a glass used at a wavelength outside
             its data. A ``vignetting_factors`` warning names the fields whose
-            factors change the pupil.
+            factors change the pupil. A ``rim_not_taken`` warning says that the
+            window knows no mounting rim, when a lens of this session has one.
 
         Raises:
             ValueError: ``[no_viewer]`` no window is open on this root, or the
@@ -11022,6 +12558,13 @@ class DesignSession(LensSession):
                 )
             result["warnings"] += glass_range_warnings(lens)
             result["warnings"] += vignetting_warnings(lens)
+            if self._rims:
+                result["warnings"].append(
+                    "rim_not_taken: this handle has no mounting rim, the window knows "
+                    "none. The lenses of this session with one are unchanged "
+                    f"({', '.join(self._rims)}). If this lens came from one of them, "
+                    "give the rim again with set_system. Tell the user."
+                )
             try:
                 _refuse_cancelled(token)  # cancelled while it was being stored
             except ValueError:
@@ -11029,7 +12572,11 @@ class DesignSession(LensSession):
                 self._zooms.pop(result["handle"], None)
                 raise
             # a viewer that connects later is greeted with this one
-            self._watch_last = (result["handle"], "get_viewer_lens")
+            self._publish_quietly(
+                lambda: self._watch_lens(
+                    result["handle"], "get_viewer_lens", self._watch.keep
+                )
+            )
             # only now that the handle is stored: this confirms the hand-over
             self._watch.publish({"event": "taken", "id": number})
             return result
@@ -11200,6 +12747,8 @@ class DesignSession(LensSession):
         measures an edge at the paraxial beam heights, this tool at the traced
         beam: an edge floor that has no value at the paraxial heights, or is
         broken only at them, is left out and named in a ``window_edges`` warning.
+        The window knows no mounting rim: for a lens with one, ``window_edges``
+        also says that it holds edges at the beam.
 
         Args:
             handle: The lens; a zoom is refused.
@@ -11252,6 +12801,9 @@ class DesignSession(LensSession):
             ):
                 raise refuse(Refusal.UNSUPPORTED_SYSTEM, folded, fix=FOLD_FIX)
             sent: dict[str, Any] = {}
+            edge_floor = asked == "default" or any(
+                key in (asked or {}) for key in ("min_edge_glass", "min_edge_air")
+            )
 
             def step(lens: Optic, problem: OptimizationProblem, added: list[Any]):
                 with _fail_as("the lens could not be written for the window"):
@@ -11286,6 +12838,11 @@ class DesignSession(LensSession):
                 *build.floor_warnings,
                 *([] if sent["edges"] is None else [sent["edges"]]),
             ]
+            if edge_floor and handle in self._rims:
+                warns.append(
+                    "window_edges: the window holds edges at the beam, not at the "
+                    "mounting rim of this lens (set_system). Tell the user."
+                )
             with _fail_as("the lens could not be read"):
                 warns += _stop_warnings(original)
             result = {
@@ -11359,6 +12916,7 @@ class DesignSession(LensSession):
                 stated = [s["thickness"] for s in data["surface_group"]["surfaces"]]
             else:
                 lens = Optic.from_dict(data)
+            links.gaps_from_positions(lens)
             count = len(lens.surfaces)
         except Exception as exc:  # noqa: BLE001 - whatever it raises, refuse
             reason = f"{type(exc).__name__}: {exc}"[:200]
@@ -11689,6 +13247,7 @@ class DesignSession(LensSession):
         maxiter: int,
         notes: list[str],
         zoom: Zoom | None = None,
+        rim: design_verify.Rim | None = None,
     ) -> tuple[str | None, list[str]]:
         """Write the file of a kept run as ``trail/<NNN>.json``, if it can be.
 
@@ -11708,6 +13267,7 @@ class DesignSession(LensSession):
                 maxiter=maxiter,
                 notes=notes,
                 zoom=zoom,
+                rim=rim,
             )
             folder = self._ensure_store_dir(_TRAIL_DIR)
             target = self._claim_trail_file(folder)
@@ -12248,6 +13808,7 @@ class DesignSession(LensSession):
                     ) from exc
             # Stored last: a refusal above never leaves a handle behind.
             stored = self._store(new)
+            self._set_rim(stored["handle"], self._rims.get(handle))
             return {"handle": stored["handle"], "source": handle, **fields}
 
     def _thermal_medium_cte(

@@ -19,6 +19,8 @@ from numba.core.errors import NumbaIRAssumptionWarning
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
 
+    from optivibe_optiland.design.verify import Rim
+
 __all__ = [
     "AirSpace",
     "Check",
@@ -65,17 +67,24 @@ class GlassEdge:
 
 @dataclass(frozen=True)
 class AirSpace:
-    """One air space between two elements, as ``verify_system`` judges it.
+    """One air space as ``verify_system`` judges it.
+
+    It lies between two elements, or between a free stop and the glass on one side
+    of it.
 
     Attributes:
-        first: The surface in front of the air, the back of an element.
-        last: The surface behind it, the front of the next element.
+        first: The surface in front of the air, the back of an element or the
+            free stop.
+        last: The surface behind it, the front of the next element or the free
+            stop.
         centre_mm: The air on axis in mm, all gaps between the two summed.
         edge_mm: The air at the edge in mm; None when a sag raises or the edge
             is not finite.
-        height_mm: The height the edge is read at, the smaller beam of the two
-            surfaces.
-        error: The words of the check for a sag that raised, else "".
+        height_mm: The height the edge is read at: the smaller beam of the two
+            surfaces; with a mounting rim and for a free stop, the height of the
+            smallest value.
+        error: The words of the check for a sag that raised or a face that ends
+            before its rim, else "".
     """
 
     first: int
@@ -110,6 +119,9 @@ class SystemReport:
         air_spaces: One entry per air space between two elements, in surface
             order; empty when there is none, the lens was not traced or a
             surface is reflective.
+        rim: The mounting rim the lens was judged with, else None.
+        stop_spaces: With a rim, the distance of a free stop to the glass on each
+            side of it, the stop one of ``first`` and ``last``; else empty.
     """
 
     verdict: Verdict
@@ -120,6 +132,8 @@ class SystemReport:
     semi_diameters: Mapping[int, float]
     glass_edges: tuple[GlassEdge, ...] = ()
     air_spaces: tuple[AirSpace, ...] = ()
+    rim: Rim | None = None
+    stop_spaces: tuple[AirSpace, ...] = ()
 
 
 _P = ParamSpec("_P")

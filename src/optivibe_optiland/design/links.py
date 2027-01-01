@@ -2,7 +2,8 @@
 
 The server works on fixed values: its edits do not follow pickups and solves,
 so a lens with links is rebuilt from its dictionary without them. No
-``update()`` is run: every value stays as stored.
+``update()`` is run: every value stays as stored. ``gaps_from_positions``
+stands here too, as the other repair of a lens that comes in.
 """
 
 from __future__ import annotations
@@ -13,7 +14,12 @@ import numbers
 from typing import Any
 
 import numpy as np
+import optiland.backend as be
 from optiland.optic import Optic
+from optiland.paraxial_path import (
+    UnsupportedParaxialGeometryError,
+    require_global_z_geometry,
+)
 
 _PICKUP_NOUNS = ("radius", "conic")
 _HEIGHT_SOLVES = {
@@ -46,7 +52,8 @@ def has_links(data: Any) -> bool:
 def lens_without_links(data: dict[str, Any]) -> tuple[Optic, list[str]]:
     """Build a lens from its dictionary, leaving its pickups and solves out.
 
-    Thicknesses and coordinates become plain floats. On a lens without a
+    Thicknesses and coordinates become plain floats; a surface without a
+    thickness counts as 0, as Optiland loads it. On a lens without a
     ``reference_cs`` or a tilt about x or y, every stored gap is then set to the
     difference of the positions, and surface 1 is put at z = 0.
 
@@ -75,7 +82,7 @@ def lens_without_links(data: dict[str, Any]) -> tuple[Optic, list[str]]:
 
     systems = [surface["geometry"]["cs"] for surface in surfaces]
     for surface, cs in zip(surfaces, systems, strict=True):
-        surface["thickness"] = _number(surface["thickness"])
+        surface["thickness"] = _number(surface.get("thickness", 0.0))
         for key in ("x", "y", "z", "rx", "ry", "rz"):
             cs[key] = _number(cs[key])
     if all(
@@ -89,6 +96,53 @@ def lens_without_links(data: dict[str, Any]) -> tuple[Optic, list[str]]:
             cs["z"] = value - z[1]
 
     return Optic.from_dict(data), texts
+
+
+def gaps_from_positions(lens: Optic) -> None:
+    """Set each stored thickness of a lens to the gap its positions hold.
+
+    The lens is changed in place. It is left as it is when it has fewer than 2
+    surfaces, a position that is no finite number (the object at minus infinity
+    aside), a ``reference_cs``, or a beam that leaves the z axis. When a value
+    was changed, surface 1 is also put at z = 0.
+
+    Args:
+        lens: A lens that comes in.
+    """
+    # Older Optiland JSON files hold no thickness, and Optiland loads 0; a lens
+    # built with z= stores 0 too. Such a lens traces right, but Optiland rebuilds
+    # every position from the stored values at the first edit.
+    surfaces = lens.surfaces.surfaces
+    if len(surfaces) < 2:
+        return
+    try:
+        z = [_number(be.to_numpy(s.geometry.cs.z)) for s in surfaces]
+    except TypeError:
+        return
+    if not (all(map(math.isfinite, z[1:])) and z[0] < math.inf):
+        return
+    if any(s.geometry.cs.reference_cs is not None for s in surfaces):
+        return
+    try:
+        require_global_z_geometry(lens.surfaces, "the check of the gaps")
+    except UnsupportedParaxialGeometryError:
+        return
+    changed = False
+    for k, surface in enumerate(surfaces[:-1]):
+        gap = z[k + 1] - z[k]
+        try:
+            stored = _number(be.to_numpy(surface.thickness))
+        except TypeError:
+            stored = math.nan
+        # 32-bit positions hold about 7 digits. A missing thickness loads as 0,
+        # so a stored 0 agrees only with a gap of exactly 0.
+        near = 3e-7 * max(1.0, abs(z[k]), abs(z[k + 1])) if stored else 0.0
+        if not math.isclose(stored, gap, rel_tol=0.0, abs_tol=near):
+            surface.thickness = gap
+            changed = True
+    if changed and z[1] != 0:
+        for surface, value in zip(surfaces, z, strict=True):
+            surface.geometry.cs.z = be.array(value - z[1])
 
 
 def _number(value: Any) -> float:

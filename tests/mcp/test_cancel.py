@@ -278,9 +278,10 @@ def test_cancelling_a_waiting_call_leaves_the_running_one_alone(
         client.wait_for(f"call {number} waiting")
         client.cancel(waiting)
         client.wait_for(f"call {number} cancel seen")
+        client.release(2)  # the hold of the second pass
         client.release(1)  # only now is the lock given up
         result = client.answer(running)["result"]["structuredContent"]
-        assert client.holds() == ["release"]
+        assert client.holds() == ["release", "release"]
         assert result["stop_reason"] != "cancelled"
         # the lock is not fair: see that the waiting call has had its turn
         turn = client.wait_for(f"call {number} done", f"call {number} refused")

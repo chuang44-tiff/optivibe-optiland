@@ -10,9 +10,16 @@ and nothing that happens here may raise into a tool call. A viewer that is
 slow, gone or talking nonsense costs a dropped link, never a failed design.
 
 Threads are the link's own: one daemon reader and one daemon writer, started
-when a link opens and joined (bounded) when it closes. The session's lock is
-never taken here, and the reader never touches the session: the cancel token
-of the active run lives under this module's single small lock.
+when a link opens and joined (bounded) when it closes, and, between ``follow``
+and ``unfollow``, one daemon thread that looks for a window while none is
+linked. It is told to end and never waited for. The session's lock is never
+taken here, and the reader never touches the session: the cancel token of the
+active run lives under this module's single small lock.
+
+What a late window has missed is kept: the last ``lens`` event and, while a run
+is on, its ``start``, ``setup`` and ``check``. They go out with the ``hello``.
+The dial lock lets one attempt to connect run at a time. The order of the locks
+is session, dial, link; no dial happens under the link's lock.
 
 The viewer is the person's own window: it listens on loopback and wrote the
 token. It may hand over a lens only when asked, and the session stores what it
@@ -71,6 +78,10 @@ JOIN_BOUND = 1.0
 POLL_WAIT = 0.2
 # How often a waiting request looks at whether its call was cancelled.
 CANCEL_WAIT = 0.1
+# How often the following thread looks for a window, and how long it leaves a
+# port file alone while no run is armed, so that a session that runs is first.
+LOOK_INTERVAL = 1.0
+LOOK_PATIENCE = 3.0
 
 _HOST = "127.0.0.1"
 _TOKEN_RE = re.compile(r"[0-9a-f]{32}")
@@ -89,15 +100,16 @@ def _read_port_file(
     where the platform has it, ``O_NONBLOCK`` where it has that too so a FIFO
     swapped in at the path cannot park the tool thread in :func:`os.open`
     (the ``fstat`` below then rejects the pipe), the opened file re-checked
-    with ``os.fstat`` against the very tests :meth:`WatchLink.poll` puts on
-    the ``lstat``, a hard cap on the bytes taken from it, and the ``fstat``
+    with ``os.fstat`` against the very tests the caller puts on the
+    ``lstat``, a hard cap on the bytes taken from it, and the ``fstat``
     compared with the ``lstat`` identity the caller acted on — a file swapped
     in between the two is not the file this link agreed to dial.
 
     Args:
         path: The port file.
-        identity: The ``(mtime_ns, size, ino)`` :meth:`WatchLink.poll` took
-            from its ``lstat`` before deciding to open this file.
+        identity: The ``(mtime_ns, size, ino)`` the caller,
+            :meth:`WatchLink.poll` or the following thread, took from its
+            ``lstat`` before deciding to open this file.
 
     Returns:
         The port to dial and the token to greet it with, or ``None`` when the
@@ -150,18 +162,22 @@ def _read_port_file(
 class WatchLink:
     """A loopback link to the watch viewer, with a reader and a writer thread.
 
+    Between :meth:`follow` and :meth:`unfollow` a third thread looks for a
+    viewer while none is linked. What a late viewer has missed is kept, see
+    :meth:`keep`. The locks are taken in the order session, dial, link.
+
     Args:
         root: The directory that holds the viewer's port file; the link reads
             nothing else and writes nothing at all.
-        on_link: Called with no arguments on the :meth:`poll` thread once a
-            link is open and its ``hello`` line is queued, so its owner can
-            hand a late viewer what it would otherwise have missed. It runs
-            before the link's two threads exist, so nothing the viewer can ask
-            for — a ``stop`` and its acknowledgement — can be numbered ahead of
-            what it is greeted with. An exception from it drops the link; it
-            never escapes.
-        clock: The seconds source for the two throttles and for the publish
-            log; a test can hand out readings of its own.
+        on_link: Called with no arguments, on the thread that opens the link,
+            once it is open and its ``hello`` line and the kept events are
+            queued. It runs before the link's two threads exist, so nothing the
+            viewer can ask for — a ``stop`` and its acknowledgement — can be
+            numbered ahead of what it is greeted with. An exception from it
+            drops the link; it never escapes.
+        clock: The seconds source for the two throttles, for the publish log
+            and for the patience of :meth:`follow`'s thread; a test can hand
+            out readings of its own.
         send_buffer: When given, the ``SO_SNDBUF`` the link asks its socket
             for, in bytes. A test hook: a small one makes a viewer that has
             stopped reading cost the writer its send timeout within a line or
@@ -183,8 +199,8 @@ class WatchLink:
         self._clock = clock
         self._send_buffer = send_buffer
         # The one small lock of the link: it guards the socket, the queue, the
-        # sequence number, the throttle stamps and the active token. Nothing
-        # here ever takes the session's lock.
+        # sequence number, the throttle stamps, the active token, what is kept
+        # and what was tried. Nothing here ever takes the session's lock.
         self._cond = threading.Condition(threading.RLock())
         self._sock: socket.socket | None = None
         self._reader: threading.Thread | None = None
@@ -195,6 +211,15 @@ class WatchLink:
         self._hello_sent = False
         self._identity: tuple[int, int, int] | None = None
         self._attempted: tuple[int, int, int] | None = None
+        # held over one attempt to connect; taken before the link's lock
+        self._dial = threading.Lock()
+        self._kept_lens: dict[str, Any] | None = None
+        self._kept_run: dict[str, dict[str, Any]] | None = None
+        # the following thread: its stop signal, when it first saw this version
+        # of the port file, and the version it may try once more
+        self._signal: threading.Event | None = None
+        self._seen: tuple[tuple[int, int, int], float] | None = None
+        self._grant: tuple[int, int, int] | None = None
         self._token: CancelToken | None = None
         self._last_step: float | None = None
         self._last_ack: float | None = None
@@ -240,7 +265,7 @@ class WatchLink:
         with self._cond:
             return self._close_reason
 
-    def poll(self) -> None:
+    def poll(self, greet: bool = True) -> None:
         """Look at the port file once and connect when it is new or changed.
 
         Called at the start of every tool call, so a session with no viewer
@@ -252,20 +277,25 @@ class WatchLink:
         is left alone, and a file that has gone away drops the link and the
         memory of it, so the next viewer to write one is found. Nothing this
         method reads, dials or starts may reach the tool that called it: any
-        failure of its own is a closed link.
+        failure of its own is a closed link. It waits for an attempt of the
+        following thread at a version not tried yet, and then does not dial
+        that version again.
+
+        Args:
+            greet: Whether a link that this call opens is sent the kept events.
         """
         try:
-            self._poll_once()
+            self._poll_once(greet)
         except Exception:  # noqa: BLE001 - a viewer is never a tool's problem
             with contextlib.suppress(Exception):
                 self.close()
 
-    def _poll_once(self) -> None:
+    def _poll_once(self, greet: bool = True) -> None:
         """The one look at the port file, which :meth:`poll` keeps off a tool.
 
-        Everything that can fail — the ``lstat``, the port file, the dial, the
-        two threads — is allowed to raise here; :meth:`poll` is what turns it
-        into a closed link.
+        A failure of the port file, the dial or the two threads ends in
+        :meth:`_open`, which raises nothing; whatever else raises here,
+        :meth:`poll` turns into a closed link.
         """
         try:
             info = os.lstat(self._path)
@@ -276,26 +306,109 @@ class WatchLink:
             with self._cond:
                 # The file is gone, so whatever stands here later is a file
                 # this link has never tried.
-                self._attempted = None
+                self._forget_locked()
             self.close()
             return
         if not self._usable(info):
             self.close()
             return
         identity = (info.st_mtime_ns, info.st_size, info.st_ino)
+        if self._settled(identity):
+            return
+        with self._dial:
+            if self._settled(identity):
+                return  # the following thread did it while this call waited
+            self.close()
+            self._open(identity, greet)
+
+    def _settled(self, identity: tuple[int, int, int]) -> bool:
+        """Whether this version of the port file leaves :meth:`poll` nothing."""
         with self._cond:
-            if self._sock is not None and self._identity == identity:
-                return
-            if self._sock is None and self._attempted == identity:
-                return
-            self._attempted = identity
-        self.close()
-        self._open(identity)
+            if self._sock is not None:
+                return self._identity == identity
+            return self._attempted == identity
+
+    def _forget_locked(self) -> None:
+        """Forget all about a port file that is gone; the caller holds the lock."""
+        self._attempted = self._grant = self._seen = None
 
     def retry(self) -> None:
-        """Forget the attempt made on the port file, so the next poll dials."""
+        """Forget the attempt made on the port file, so the next poll dials.
+
+        It waits for an attempt that is under way, which would else write
+        "tried" over this.
+        """
+        with self._dial, self._cond:
+            self._attempted = self._grant = None
+
+    def follow(self) -> None:
+        """Start the thread that looks for a window while none is linked.
+
+        A second call while it is in force does nothing, and a thread the
+        operating system refuses is no error.
+        """
         with self._cond:
-            self._attempted = None
+            if self._signal is not None:
+                return
+            signal = threading.Event()
+            thread = threading.Thread(target=self._follow, args=(signal,), daemon=True)
+            try:
+                thread.start()
+            except RuntimeError:
+                return
+            self._signal = signal
+
+    def unfollow(self) -> None:
+        """Tell the following thread to end, without waiting for it."""
+        with self._cond:
+            if self._signal is not None:
+                self._signal.set()
+                self._signal = None
+
+    def _follow(self, signal: threading.Event) -> None:
+        """Look once per :data:`LOOK_INTERVAL` until ``signal`` is set."""
+        while not signal.wait(LOOK_INTERVAL):
+            with contextlib.suppress(Exception):  # one look lost, not the thread
+                self._look(signal)
+
+    def _look(self, signal: threading.Event) -> None:
+        """Connect to a window when there is something to show it.
+
+        With a run armed a version of the port file is tried at once, without
+        one after :data:`LOOK_PATIENCE`. It is tried once, plus once more for
+        each run armed after it was tried. Nothing is closed here.
+
+        Args:
+            signal: The stop signal of the thread that looks. Once set, the grant
+                is left as it is and nothing is dialled.
+        """
+        with self._cond:
+            nothing = self._kept_lens is None and self._token is None
+            if self._sock is not None or nothing:
+                return
+        try:
+            info = os.lstat(self._path)
+        except (OSError, ValueError):
+            with self._cond:
+                self._forget_locked()
+            return
+        if not self._usable(info):
+            return
+        identity = (info.st_mtime_ns, info.st_size, info.st_ino)
+        now = self._clock()
+        with self._cond:
+            if self._seen is None or self._seen[0] != identity:
+                self._seen = (identity, now)
+            if self._token is None and now - self._seen[1] < LOOK_PATIENCE:
+                return
+        with self._dial:
+            with self._cond:
+                if signal.is_set() or self._sock is not None:
+                    return
+                if self._attempted == identity and self._grant != identity:
+                    return
+                self._grant = None
+            self._open(identity, signal=signal)
 
     def publish(self, event: dict[str, Any]) -> None:
         """Queue one event for the viewer, without blocking and without raising.
@@ -313,7 +426,8 @@ class WatchLink:
         backlog of old ones; every other event joins the FIFO, and a FIFO that
         reaches :data:`QUEUE_LIMIT` means the viewer has stopped reading and
         the link is closed instead of the tool being made to wait. Nothing is
-        queued at all while no link is open.
+        queued at all while no link is open; what a late window needs is kept
+        all the same, see :meth:`keep`.
 
         Args:
             event: The event dict, which must be JSON-safe; ``seq`` is added
@@ -322,6 +436,7 @@ class WatchLink:
         full = False
         try:
             with self._cond:
+                self._keep_locked(event)
                 if self._sock is None:
                     return
                 full = self._publish_locked(event)
@@ -331,6 +446,41 @@ class WatchLink:
             return
         if full:
             self.close()
+
+    def keep(self, event: dict[str, Any]) -> None:
+        """Keep an event for a window that comes later, without sending it.
+
+        Args:
+            event: The event dict; a copy of it is kept.
+        """
+        with (
+            contextlib.suppress(TypeError, ValueError, OverflowError, RecursionError),
+            self._cond,
+        ):
+            self._keep_locked(event)
+
+    def _keep_locked(self, event: dict[str, Any]) -> None:
+        """Keep a copy of what a late window would miss; the caller holds the lock.
+
+        The copy is made before the old one is replaced, so an event that
+        cannot be sent leaves the one before it.
+
+        Args:
+            event: Any event; only a ``lens``, a run's ``start``, ``setup`` and
+                ``check`` are kept, and a run's ``end`` forgets the run.
+        """
+        kind, state = event.get("event"), event.get("state")
+        if kind == "lens":
+            self._kept_lens = json_safe(event)
+        elif kind == "run" and state == "start":
+            self._kept_run = {"start": json_safe(event)}
+        elif kind == "run" and state == "end":
+            self._kept_run = None
+        elif self._kept_run is not None:
+            if kind == "setup":
+                self._kept_run["setup"] = json_safe(event)
+            elif kind == "run" and state == "check":
+                self._kept_run["check"] = json_safe(event)
 
     def _publish_locked(self, event: dict[str, Any]) -> bool:
         """Number, serialise and queue one event; the caller holds the lock.
@@ -419,6 +569,8 @@ class WatchLink:
         """Make ``token`` the run a ``stop`` from the viewer should cancel."""
         with self._cond:
             self._token = token
+            if self._sock is None:
+                self._grant = self._attempted  # the thread may try it once more
 
     def disarm(self) -> None:
         """Say the armed run is over, so a later ``stop`` has nothing to do."""
@@ -469,8 +621,8 @@ class WatchLink:
         actually started, so one the operating system refused before it ran is
         never joined. It is idempotent and it never raises: a
         socket the peer already reset is closed as quietly as one still open.
-        The armed token, the memory of the port file and the last
-        :attr:`close_reason` survive, so a run that is still finishing can
+        The armed token, the memory of the port file, the kept events and the
+        last :attr:`close_reason` survive, so a run that is still finishing can
         disarm itself and a dropped viewer is not re-dialled on every tool
         call.
 
@@ -510,10 +662,10 @@ class WatchLink:
         """Whether the file a stat result describes is worth reading.
 
         Args:
-            info: What ``os.lstat`` in :meth:`poll`, or the ``os.fstat`` after
-                the port file has been opened, said about it. The two are
-                asked the same questions, so a file cannot be a plain file to
-                one and something else to the other.
+            info: What ``os.lstat`` in :meth:`poll` or :meth:`_look`, or the
+                ``os.fstat`` after the port file has been opened, said about it.
+                The two are asked the same questions, so a file cannot be a
+                plain file to one and something else to the other.
 
         Returns:
             True only for a regular file (never a symbolic link) no larger
@@ -528,32 +680,42 @@ class WatchLink:
             return info.st_uid == os.getuid()
         return True
 
-    def _open(self, identity: tuple[int, int, int]) -> None:
+    def _open(
+        self,
+        identity: tuple[int, int, int],
+        greet: bool = True,
+        signal: threading.Event | None = None,
+    ) -> None:
         """Dial the viewer named by the port file and start its two threads.
 
         The greeting goes out before either thread exists: the
-        ``hello`` line and whatever :attr:`_on_link` hands a late viewer are
-        already numbered and queued by the time the reader can hear a ``stop``,
-        so the acknowledgement of the first thing a viewer asks for can never
-        be numbered ahead of the lens it is shown. A thread the operating
-        system refuses is never recorded as one of the link's, so
-        :meth:`close` has nothing to join that was not started.
+        ``hello`` line and the kept events are already numbered and queued by
+        the time the reader can hear a ``stop``, so the acknowledgement of the
+        first thing a viewer asks for can never be numbered ahead of the lens
+        it is shown. A thread the operating system refuses is never recorded as
+        one of the link's, so :meth:`close` has nothing to join that was not
+        started. A version counts as tried when the attempt ends. Nothing is
+        raised, and only the socket made here is ever closed.
 
         Args:
             identity: The ``(mtime_ns, size, ino)`` of the file being opened,
-                as recorded by :meth:`poll`.
+                as the caller's ``lstat`` gave it. The caller holds the dial
+                lock.
+            greet: Whether to send the kept events.
+            signal: The stop signal of the following thread, on its attempts
+                only. Once set, the socket does not become the link's and
+                nothing about what was tried changes.
         """
-        fields = _read_port_file(self._path, identity)
-        if fields is None:
-            self._forget_if_changed(identity)
-            return
-        port, token = fields
+        sock = None
+        installed = unread = False
         try:
+            fields = _read_port_file(self._path, identity)
+            if fields is None:
+                unread = True
+                return
+            port, token = fields
             # Loopback only, whatever the file might have named.
             sock = socket.create_connection((_HOST, port), timeout=CONNECT_TIMEOUT)
-        except OSError:
-            return
-        try:
             # ``create_connection`` leaves the *connect* timeout on the
             # socket. The send timeout is a different bound, and it is the one
             # this link means, so say which of the two this socket carries.
@@ -561,52 +723,61 @@ class WatchLink:
             sock.settimeout(SEND_TIMEOUT)
             if self._send_buffer is not None:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, self._send_buffer)
-        except OSError:
-            with contextlib.suppress(OSError):
-                sock.close()
-            return
-        with self._cond:
-            self._sock = sock
-            self._identity = identity
-            self._seq = 0
-            self._lines.clear()
-            self._step = None
-            self._hello_sent = False
-            self._close_reason = None
-            self._queue_locked(_hello_line(token), seq=0)
-            self._hello_sent = True
-        if self._on_link is not None:
-            try:
+            with self._cond:
+                if signal is not None and signal.is_set():
+                    return
+                self._sock = sock
+                installed = True
+                self._identity = self._attempted = identity
+                self._grant = None
+                self._seq = 0
+                self._lines.clear()
+                self._step = None
+                self._hello_sent = False
+                self._close_reason = None
+                self._queue_locked(_hello_line(token), seq=0)
+                self._hello_sent = True
+                if greet:
+                    run = self._kept_run or {}
+                    parts = (run.get(k) for k in ("start", "setup", "check"))
+                    for event in (self._kept_lens, *parts):
+                        if event is not None:
+                            self._publish_locked(event)
+            if self._on_link is not None:
                 self._on_link()
-            except Exception:  # noqa: BLE001 - a viewer is never a tool's problem
-                self.close()
-                return
-        with self._cond:
-            if self._sock is not sock:
-                return  # the greeting gave the link up; there is nothing to run
-        reader = threading.Thread(target=self._read_loop, args=(sock,), daemon=True)
-        try:
-            reader.start()
-        except RuntimeError:
-            self.close()
-            return
-        with self._cond:
-            if self._sock is sock:
+            # one turn of the lock: a close comes before both or finds both
+            with self._cond:
+                if self._sock is not sock:
+                    return  # the greeting gave the link up; there is nothing to run
+                reader = threading.Thread(
+                    target=self._read_loop, args=(sock,), daemon=True
+                )
+                reader.start()
                 self._reader = reader
-        writer = threading.Thread(target=self._write_loop, args=(sock,), daemon=True)
-        try:
-            writer.start()
-        except RuntimeError:
-            self.close()
-            return
-        with self._cond:
-            if self._sock is sock:
+                writer = threading.Thread(
+                    target=self._write_loop, args=(sock,), daemon=True
+                )
+                writer.start()
                 self._writer = writer
+        except Exception:  # noqa: BLE001 - a viewer is never a tool's problem
+            if installed:
+                self.close(sock)
+        finally:
+            if not installed:
+                if sock is not None:
+                    with contextlib.suppress(OSError):
+                        sock.close()
+                with self._cond:
+                    given_up = signal is not None and signal.is_set()
+                    if not given_up:
+                        self._attempted = identity
+                if unread and not given_up:
+                    self._forget_if_changed(identity)
 
     def _forget_if_changed(self, identity: tuple[int, int, int]) -> None:
         """Drop the memory of a file that is no longer the one that was read.
 
-        :meth:`poll` has already written this file's identity down as tried.
+        :meth:`_open` has just written this file's identity down as tried.
         When the read failed only because the viewer rewrote the file between
         that ``lstat`` and the ``fstat`` after the open, what stands here now
         is a different file, and a link that refused to look at it again would

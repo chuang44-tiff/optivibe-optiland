@@ -1415,15 +1415,16 @@ def test_a_late_viewer_is_left_blank_when_no_lens_exists_yet(tmp_path):
         viewer.close()
 
 
-def test_a_late_viewer_of_a_gone_lens_gets_no_lens_event(tmp_path):
+def test_a_late_viewer_of_a_gone_lens_gets_it_as_it_was_kept(tmp_path):
     session = DesignSession(tmp_path)
     handle = session.new_lens()["handle"]
-    session._lenses.pop(handle)  # the record outlives the lens it named
+    session._lenses.pop(handle)  # the kept event outlives the lens it named
     viewer = FakeViewer(tmp_path)
     try:
         session.list_samples()
         events = _await(viewer, "list_samples")
-        assert [event["event"] for event in events] == ["hello", "call"]
+        assert [event["event"] for event in events] == ["hello", "lens", "call"]
+        assert events[1]["handle"] == handle
     finally:
         session.close()
         viewer.close()
@@ -1763,8 +1764,9 @@ def test_an_evaluation_count_that_is_not_an_int_is_null(tmp_path, count):
     assert step["evals"] is None
 
 
-def test_no_setup_is_built_without_a_link(tmp_path):
+def test_a_setup_without_a_link_asks_no_merit(tmp_path):
     session = DesignSession(tmp_path)  # no viewer: no port file
+    handle = session.load_lens(sample="CookeTriplet")["handle"]
     asked: list[int] = []
 
     class Asked(_Problem):
@@ -1772,9 +1774,15 @@ def test_no_setup_is_built_without_a_link(tmp_path):
             asked.append(1)
             return 1.0
 
-    observer = session_module._StepObserver(session._watch, Asked(), None, "lens-1")
+    session._watch.publish(
+        {"event": "run", "state": "start", "tool": "optimize", "stop_reason": None}
+    )
+    observer = session_module._StepObserver(
+        session._watch, Asked(), session._get(handle), handle
+    )
     observer.publish_setup([], None)
     assert asked == []
+    assert session._watch._kept_run["setup"]["merit"] is None
     session.close()
 
 

@@ -20,12 +20,11 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
+      # Few jobs: GitHub is short of Mac machines and cancels a job that waits 15 minutes for one.
       matrix:
         part:
           - --windows
-          - --rest --part 1/3
-          - --rest --part 2/3
-          - --rest --part 3/3
+          - --rest
     steps:
       - uses: actions/checkout@v5
         with:

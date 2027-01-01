@@ -215,10 +215,11 @@ def read_zoom(data: Any) -> tuple[Optic, list[dict[str, Any]]]:
 
 def _read_zoom(data: Any) -> tuple[Optic, list[dict[str, Any]]]:
     keys = {"version", "configurations", "links", "optivibe_zoom"}
-    if not isinstance(data, dict) or set(data) != keys:
+    # the mounting rim of the lens, there only with one
+    if not isinstance(data, dict) or set(data) - {"optivibe_rim"} != keys:
         raise ZoomFileError(
             f"the keys of a zoom file are {', '.join(sorted(keys))}, no more and "
-            "no fewer"
+            "no fewer, except optivibe_rim for a lens with a mounting rim"
         )
     if type(data["version"]) is not int or data["version"] != 1:
         raise ZoomFileError("version is not 1")

@@ -69,6 +69,7 @@ def _says(value) -> bool:
 
 
 @pytest.mark.parametrize("run", [_plain_run, _zoom_run], ids=["plain", "zoom"])
+@pytest.mark.usefixtures("first_pass_alone")
 def test_the_answer_has_what_the_optimizer_counted(session, monkeypatch, run):
     """Mutations: ``iterations`` given; the key only on a plain lens."""
     counts = _recorded(monkeypatch)
@@ -82,6 +83,7 @@ def test_the_answer_has_what_the_optimizer_counted(session, monkeypatch, run):
 # --- two stages ---------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("first_pass_alone")
 def test_two_real_stages_are_summed(session, monkeypatch):
     """Mutation: only the last stage."""
     counts = _recorded(monkeypatch)
@@ -100,6 +102,7 @@ def test_two_real_stages_are_summed(session, monkeypatch):
     ],
     ids=["firm_kept", "light_stands", "all_restored", "none_kept"],
 )
+@pytest.mark.usefixtures("first_pass_alone")
 def test_every_stage_that_ran_counts(
     session, monkeypatch, light, firm, kept, floors, verdict, iterations
 ):

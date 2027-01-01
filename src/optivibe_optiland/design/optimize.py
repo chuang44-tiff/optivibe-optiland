@@ -18,6 +18,9 @@ Importing this module registers the operand ``lateral_color`` in Optiland's
 ``operand_registry``. :class:`LateralColorBlock` is the same quantity as one row
 of a residual block, whose chief rays are traced with the other rays of the
 merit.
+
+:func:`scale_by_effect` is a step before a run: it scales every variable of a
+problem by what it does to the merit rows.
 """
 
 from __future__ import annotations
@@ -41,6 +44,8 @@ from optiland.optimization import (
     ResidualBlock,
     minimize,
 )
+from optiland.optimization.evaluators import FiniteDiffEvaluator
+from optiland.optimization.scaling import Scaler
 from optiland.optimization.state import OptimizationResult, OptimizationState
 from optiland.optimization.stopping import StoppingBase
 
@@ -58,10 +63,12 @@ if TYPE_CHECKING:
     from optiland.optimization import BlockContext, CancelToken, Observer
 
 __all__ = [
+    "CurvatureScaler",
     "LateralColorBlock",
     "OptimizeOutcome",
     "merit_no_worse",
     "optimize_and_verify",
+    "scale_by_effect",
 ]
 
 
@@ -73,6 +80,12 @@ _SAME_COLOR_UM = 1e-9
 # _AIM_ABS + _AIM_REL * abs(robust row).
 _AIM_ABS = 1e-6
 _AIM_REL = 1e-4
+# A variable is scaled as if it had at least this part of the largest effect.
+_LEAST_EFFECT = 1e-3
+# Optiland's decenter variable applies its scaler twice to its value, its NURBS
+# variables not at all, and all of them once to the bounds: a new scaler would put
+# the bounds in the wrong place, so these keep theirs.
+_OWN_SCALING = ("decenter", "nurbs_control_point", "nurbs_weight")
 
 
 def _checked_primary(optic: Optic, wavelength: float, axis: str) -> Any:
@@ -149,6 +162,106 @@ operand_registry.register(
     overwrite=getattr(operand_registry.get("lateral_color"), "__module__", None)
     == __name__,
 )
+
+
+class CurvatureScaler(Scaler):
+    """Give the optimizer a curvature, 10 / R, for a radius variable in mm.
+
+    The factor 10 is that of Optiland's ``reciprocal_radius``. The bounds, in mm,
+    stand on its own side of 0, the side ``negative`` names: a bound on the wrong
+    side is a ValueError, also a 0 there. Bounds on both sides of 0 are not for
+    it. Without bounds the radius may pass through flat.
+
+    Attributes:
+        negative: Whether the radius is on the negative side, so that a flat
+            surface reads -inf and stays on that side.
+    """
+
+    def __init__(self, negative: bool = False) -> None:
+        """Take the side of the radius.
+
+        Args:
+            negative: Whether the radius is on the negative side.
+        """
+        self.negative = negative
+
+    def scale(self, value: Any) -> Any:
+        """Return 10 / ``value``: 0 for an infinite radius, inf for a radius of 0."""
+        return 10.0 / value if value != 0 else math.inf
+
+    def inverse_scale(self, scaled_value: Any) -> Any:
+        """Return the radius of a scaled number; 0 is flat on the side kept."""
+        if scaled_value == 0:
+            return -math.inf if self.negative else math.inf
+        return 10.0 / scaled_value
+
+    def transform_bounds(
+        self, min_val: float | None, max_val: float | None
+    ) -> tuple[float | None, float | None]:
+        """Return the bounds in mm as bounds of the curvature, which turns them round.
+
+        Args:
+            min_val: The smallest radius in mm, or None.
+            max_val: The largest radius in mm, or None.
+
+        Returns:
+            The lower and upper bound of the scaled number; (None, None) without
+            bounds.
+
+        Raises:
+            ValueError: For a bound on the other side of 0.
+        """
+        if min_val is None and max_val is None:
+            return None, None
+        if self.negative:
+            wrong = (min_val is not None and min_val >= 0) or (
+                max_val is not None and max_val > 0
+            )
+        else:
+            wrong = (min_val is not None and min_val < 0) or (
+                max_val is not None and max_val <= 0
+            )
+        if wrong:
+            side = "negative" if self.negative else "positive"
+            msg = f"bounds {min_val} to {max_val} mm are not on the {side} side of 0"
+            raise ValueError(msg)
+        if self.negative:
+            low = 10.0 / max_val if max_val else None
+            return low, 0.0 if min_val is None else 10.0 / min_val
+        high = 10.0 / min_val if min_val else None
+        return 0.0 if max_val is None else 10.0 / max_val, high
+
+    @property
+    def monotonic(self) -> bool:
+        """False: a larger radius is a smaller number."""
+        return False
+
+
+class _EffectScaler(Scaler):
+    """The numbers and bounds of another scaler, multiplied by a variable's effect."""
+
+    def __init__(self, own: Scaler, effect: float) -> None:
+        self.own = own
+        self.effect = effect
+
+    def scale(self, value: Any) -> Any:
+        return self.own.scale(value) * self.effect
+
+    def inverse_scale(self, scaled_value: Any) -> Any:
+        return self.own.inverse_scale(scaled_value / self.effect)
+
+    def transform_bounds(
+        self, min_val: float | None, max_val: float | None
+    ) -> tuple[float | None, float | None]:
+        low, high = self.own.transform_bounds(min_val, max_val)
+        return (
+            None if low is None else low * self.effect,
+            None if high is None else high * self.effect,
+        )
+
+    @property
+    def monotonic(self) -> bool:
+        return self.own.monotonic
 
 
 class LateralColorBlock(ResidualBlock):
@@ -361,6 +474,17 @@ def _stands_at_start(result: object, start_values: list[float]) -> bool:
         return False
 
 
+def _physical(variable: Any) -> float:
+    """The variable's value in the lens, unscaled: a thickness as the surface holds it.
+
+    Optiland reads a thickness as a difference of positions, which can miss the
+    last digit.
+    """
+    if variable.type == "thickness":
+        return _scalar(variable.optic.surfaces[variable.surface_number].thickness)
+    return _scalar(variable.variable.get_value())
+
+
 def _clamp_round_off(problem: OptimizationProblem, x: object) -> None:
     """Set each variable that round-off left outside a bound to that bound.
 
@@ -386,24 +510,19 @@ def _clamp_round_off(problem: OptimizationProblem, x: object) -> None:
     for variable, number in zip(problem.variables, values, strict=True):
         if variable.min_val is None and variable.max_val is None:
             continue
-        if variable.type == "thickness":
-            surface = variable.optic.surfaces[variable.surface_number]
-            now = _scalar(surface.thickness)
-        else:
-            now = _scalar(variable.variable.get_value())
+        now = _physical(variable)
         low, high = variable.bounds
         scaled = _scalar(number)
-        if (
-            variable.min_val is not None
-            and scaled >= _scalar(low)
-            and now < _scalar(variable.min_val)
-        ):
+        # a NaN is within nothing
+        within = (low is None or scaled >= _scalar(low)) and (
+            high is None or scaled <= _scalar(high)
+        )
+        # a flat surface on a bound of 0 curvature is no round-off
+        if not within or not math.isfinite(now):
+            continue
+        if variable.min_val is not None and now < _scalar(variable.min_val):
             bound = variable.min_val
-        elif (
-            variable.max_val is not None
-            and scaled <= _scalar(high)
-            and now > _scalar(variable.max_val)
-        ):
+        elif variable.max_val is not None and now > _scalar(variable.max_val):
             bound = variable.max_val
         else:
             continue
@@ -728,6 +847,109 @@ def _check_max_seconds(max_seconds: object) -> float:
             f"max_seconds must be finite and greater than 0, got {max_seconds!r}"
         )
     return budget
+
+
+def _stays(number: Any, scaled: Any) -> bool:
+    """Whether a number or bound that is finite and not 0 is still so when scaled."""
+    if number is None:
+        return True
+    number = _scalar(number)
+    if not math.isfinite(number) or number == 0:
+        return True
+    scaled = _scalar(scaled)
+    return math.isfinite(scaled) and scaled != 0
+
+
+def _set_effects(
+    problem: OptimizationProblem, values: list[float], effects: list[float]
+) -> None:
+    """Multiply every variable's scaler by its effect: all of them, or none.
+
+    ``initial_value``, which ``Variable.reset`` writes back, is a number of the
+    scaler too and is multiplied with it. None is set when a start value, initial
+    value or bound would not survive it.
+    """
+    new = []
+    for variable, value, effect in zip(problem.variables, values, effects, strict=True):
+        if variable.type in _OWN_SCALING:
+            continue
+        own = variable.variable.scaler
+        ours = _EffectScaler(own, effect)
+        limits = (variable.min_val, variable.max_val)
+        initial = _scalar(variable.initial_value)
+        was = (own.scale(value), initial, *own.transform_bounds(*limits))
+        now = (ours.scale(value), initial * effect, *ours.transform_bounds(*limits))
+        if not all(map(_stays, was, now)):
+            return
+        new.append((variable, ours, initial * effect))
+    for variable, ours, initial in new:
+        variable.variable.scaler = ours
+        variable.initial_value = initial
+
+
+@on_numpy
+def scale_by_effect(
+    problem: OptimizationProblem,
+    lenses: list[Optic],
+    cancel_token: CancelToken | None = None,
+) -> tuple[int, bool]:
+    """Scale every variable of ``problem`` by its effect on the merit rows.
+
+    A step of its own, before :func:`optimize_and_verify`. One finite-difference
+    Jacobian is taken at the start, under the aiming a ``"dls"`` run of these
+    lenses would have, and the effect of a variable is the norm of its column,
+    at least 1/1000 of the largest. Its scaler is replaced by one that multiplies
+    the old one's numbers and bounds by the effect, so that every column starts
+    at a norm of 1 or less; bounds stay what they are in the lens. The scalers
+    stay on the problem. A decenter or NURBS variable keeps its own.
+
+    The lens is given back with the values it had. An ``index`` variable replaces
+    its catalog glass with a dispersionless model material here, as in a run.
+
+    No scaler is set after a STOP or an exception, when the largest effect is 0
+    or not finite, or when a value or bound would become 0 or infinite. It is not
+    cut by a time limit.
+
+    Args:
+        problem: The problem of the run, with rows and variables on ``lenses``.
+        lenses: Every lens of the run.
+        cancel_token: Optiland's cancel token of the run. It is asked before the
+            check of the aiming and at every evaluation of the Jacobian.
+
+    Returns:
+        The residual evaluations it took and whether STOP ended it; after a STOP
+        the evaluation it interrupted is counted too.
+
+    Raises:
+        ValueError: For a problem that is already scaled.
+    """
+    if any(isinstance(v.variable.scaler, _EffectScaler) for v in problem.variables):
+        raise ValueError("scale_by_effect: the problem is already scaled")
+    if not len(problem.variables):
+        return 0, False
+    if cancel_token is not None and cancel_token.cancelled:
+        return 0, True
+    values = [_physical(variable) for variable in problem.variables]
+    stopped = False
+    try:
+        with _fast_aiming(problem, lenses), _asking(problem, cancel_token):
+            evaluator = FiniteDiffEvaluator(problem)
+            x = evaluator.read_x()
+            jacobian = evaluator.jacobian(x)
+    except _StopNow:
+        stopped = True
+    finally:
+        # by itself: Optiland's way back goes through the scaler
+        for variable, value in zip(problem.variables, values, strict=True):
+            variable.variable.update_value(value)
+        problem.update_optics()
+    if not stopped:
+        # hypot neither overflows nor underflows on the way to a norm
+        norms = [math.hypot(*column) for column in jacobian.T]
+        least = _LEAST_EFFECT * max(norms)
+        if 0 < least < math.inf:
+            _set_effects(problem, values, [max(norm, least) for norm in norms])
+    return evaluator.nfev, stopped
 
 
 def _dls_stop_reason(

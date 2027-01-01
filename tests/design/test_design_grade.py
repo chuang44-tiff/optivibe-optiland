@@ -288,3 +288,17 @@ def test_field_clamp_follows_the_system_check_rule_at_the_boundary():
     outside.fields.fields[2].y = 19.7
     assert verify_system(outside, system).verdict == "fail"
     assert measure(outside, _row(fraction=1.0), system).value is None
+
+
+def test_grade_judges_the_edges_at_the_brief_s_rim():
+    """Caught: the rim of the criteria file not read."""
+    row = _row(metric="min_edge_glass_mm", fraction=None, comparator="ge", threshold=0)
+    plain = grade(CookeTriplet(), _criteria(row))
+    rim = design_verify.Rim(margin_mm=0.5)
+    system = dataclasses.replace(SYSTEM, rim=rim)
+    rimmed = grade(CookeTriplet(), _criteria(row, system=system))
+    assert plain.system.rim is None
+    assert rimmed.system.rim == rim
+    assert rimmed.rows[0].value < plain.rows[0].value
+    assert rimmed.rows[0].basis.endswith("at a rim of beam + 0.5 mm")
+    assert plain.rows[0].basis.endswith("a mounting rim is not included")

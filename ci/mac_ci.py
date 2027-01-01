@@ -10,22 +10,29 @@ runs all other tests there too, and needs no Docker. ``--rest`` runs only those
 other tests, and with ``--part I/N`` one part of them (``tests/part.py``).
 
 ``--post`` also writes the result of a local run on the commit at GitHub, as
-the status ``mac-ci/local``; the tree has to be clean.
+the status ``mac-ci/local``; the tree has to be clean, and no commit that is not
+on ``origin/main`` may hold personal data (``ci/personal.py``). It says too when
+Optiland has a newer release than the pinned one; that changes no result.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
 import sys
+import tomllib
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 KNOWN = ROOT / "ci" / "mac-known-failures.txt"
 WINDOWS = "tests/viewer"
+# of PyPI's answer about Optiland, which is far smaller
+MOST_BYTES = 20_000_000
 PYTEST = [sys.executable, "-m", "pytest", "-p", "no:cacheprovider"]
 QUIET = ["-q", "-rfE", "-W", "ignore", "--color=no"]
 
@@ -97,6 +104,39 @@ def git(*arguments: str) -> str:
     return done.stdout.strip()
 
 
+def commits_are_clean(contributor: bool) -> bool:
+    """Whether no new commit holds personal data; prints what is found."""
+    script = str(ROOT / "ci" / "personal.py")
+    command = [sys.executable, script, "--commits", "refs/remotes/origin/main"]
+    command += ["--contributor"] * contributor
+    return subprocess.run(command, cwd=ROOT, check=False).returncode == 0
+
+
+def optiland_news() -> str:
+    """Whether Optiland has a newer release than the pinned one; "" when not.
+
+    It is a remark: whatever goes wrong here must not end the check.
+    """
+    try:
+        project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        wanted = project["project"]["dependencies"]
+        pin = next(w for w in wanted if w.startswith("optiland==")).partition("==")[2]
+        url = "https://pypi.org/pypi/optiland/json"
+        with urllib.request.urlopen(url, timeout=5) as answer:
+            newest = json.loads(answer.read(MOST_BYTES))["info"]["version"]
+        # a short number and nothing else: the text goes into a status and a session
+        if not re.fullmatch(r"[0-9]{1,5}(\.[0-9]{1,5}){0,4}", newest):
+            raise ValueError("no plain version")
+        # 0.8 is 0.8.0
+        new, old = (
+            [int(n) for n in re.sub(r"(\.0+)+$", "", v).split(".")]
+            for v in (newest, pin)
+        )
+    except Exception:  # noqa: BLE001
+        return "Optiland's newest release is not known"
+    return f"Optiland {newest} is out, we use {pin}" if new > old else ""
+
+
 def rest(workers: int, part: str | None = None) -> bool:
     """All tests but those of the windows, on macOS itself."""
     # offscreen: a test that opens a window after all cannot show it
@@ -153,6 +193,9 @@ def main() -> None:
     what.add_argument("--rest", action="store_true")
     parser.add_argument("--part", metavar="I/N", help="one part of --rest")
     parser.add_argument("--post", action="store_true")
+    parser.add_argument(
+        "--contributor", action="store_true", help="the commits' author may be anyone"
+    )
     parser.add_argument("--workers", type=int, default=8)
     given = parser.parse_args()
     if sys.platform != "darwin":
@@ -164,6 +207,10 @@ def main() -> None:
         parser.error("--post is for the local run")
     if given.post and git("status", "--porcelain"):
         parser.error("--post needs a clean tree")
+    if given.contributor and not given.post:
+        parser.error("--contributor goes with --post")
+    if given.post and not commits_are_clean(given.contributor):
+        raise SystemExit("the commits are not known to be clean: nothing is run")
     commit = git("rev-parse", "HEAD")
     if given.rest:
         good = rest(given.workers, given.part)
@@ -174,10 +221,13 @@ def main() -> None:
     if given.post:
         if git("rev-parse", "HEAD") != commit or git("status", "--porcelain"):
             raise SystemExit("the tree changed during the run: nothing is posted")
+        news = optiland_news()
+        print(news or "Optiland: no newer release")
         fields = [
             f"state={'success' if good else 'failure'}",
             "context=mac-ci/local",
-            "description=uv run python ci/mac_ci.py on the maintainer's Mac",
+            "description=uv run python ci/mac_ci.py on the maintainer's Mac"
+            + (f". {news}" if news else ""),
         ]
         flags = [part for field in fields for part in ("-f", field)]
         url = f"repos/{{owner}}/{{repo}}/statuses/{commit}"

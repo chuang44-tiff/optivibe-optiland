@@ -83,6 +83,7 @@ ANSWER_KEYS = {
     "readback",
     "trail",
     "merit_now",
+    "second_pass",
 }
 POSITION_KEYS = {
     "index",

@@ -35,7 +35,10 @@ def make_tree(root: Path, files: dict) -> Path:
 
 
 def pytest_in(root: Path, *arguments: str) -> subprocess.CompletedProcess:
-    env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
+    # A shell, or a window test before this one, may have left these: the options
+    # would change the child's run, and color would cut its last line into pieces.
+    dropped = {"PYTEST_ADDOPTS", "FORCE_COLOR", "PY_COLORS"}
+    env = {k: v for k, v in os.environ.items() if k not in dropped}
     return subprocess.run(
         [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", *arguments],
         cwd=root,
@@ -79,7 +82,13 @@ def test_the_files_are_split_after_k_has_chosen(tmp_path):
         assert ids == [f"test_{name}.py::test_pick_{name}"]
 
 
-def test_the_deselected_are_counted(tmp_path):
+def test_the_deselected_are_counted(tmp_path, monkeypatch):
+    # The console of Optiland's window sets FORCE_COLOR for the whole process.
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    monkeypatch.setenv("PY_COLORS", "1")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--color=yes")
+    # NO_COLOR from the shell would hide a FORCE_COLOR left in.
+    monkeypatch.delenv("NO_COLOR", raising=False)
     done = pytest_in(make_tree(tmp_path, FILES), "--part", "1/5")
     assert done.returncode == 0, done.stdout
     assert "2 passed, 8 deselected" in done.stdout

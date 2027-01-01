@@ -9,7 +9,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "optivibe-optiland"
-version = "0.1.1"
+version = "0.1.2"
 description = "OptiVibe for Optiland: agentic lens design, from a written brief to a graded, saved lens while you watch. UNOFFICIAL, not made by the Optiland project."
 readme = "README.md"
 license = "MIT"

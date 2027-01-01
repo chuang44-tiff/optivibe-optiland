@@ -7,6 +7,7 @@ design server. It is started with ``python -m optivibe_optiland --root DIR``.
 from __future__ import annotations
 
 import atexit
+import contextlib
 import functools
 import inspect
 import json
@@ -28,7 +29,7 @@ from optivibe_optiland.refusals import Refusal, refuse
 from optivibe_optiland.session import CALL_TOKEN, DesignSession
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
     from mcp.server.context import (
@@ -635,13 +636,25 @@ def create_server(root: str | Path) -> MCPServer:
     """
     session = DesignSession(root)
     started = _clock()
-    # The watch link's two threads belong to this process, not to the viewer:
+
+    @contextlib.asynccontextmanager
+    async def looking(_: MCPServer) -> AsyncIterator[dict[str, Any]]:
+        """Look for a watch window while the server serves."""
+        session._watch.follow()
+        try:
+            yield {}
+        finally:
+            session._watch.unfollow()
+
+    # The watch link's threads belong to this process, not to the viewer:
     # when the server goes, the link goes with it. What is
     # registered is the session's unlocked exit path, not ``close``: a tool
     # still running in a daemon thread must not decide when the process is
     # allowed to leave.
     atexit.register(session._shutdown_watch)
-    server = MCPServer("optivibe-optiland", instructions=_DESIGN_INSTRUCTIONS)
+    server = MCPServer(
+        "optivibe-optiland", instructions=_DESIGN_INSTRUCTIONS, lifespan=looking
+    )
     # Before the cancel middleware, so that a refused call starts no task.
     server.middleware.append(_refuse_unknown_arguments(server))
     server.middleware.append(_cancel_with_call)

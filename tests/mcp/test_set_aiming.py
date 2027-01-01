@@ -34,12 +34,12 @@ SIX = {
     "primary_index": 1,
 }
 NAMES = list(SIX)
-FIX = "Fix: give all six, or only handle and ray_aiming to change the ray aiming alone"
+FIX = "Fix: give all six, or only handle with ray_aiming, rim or both"
 TOGETHER = (
     "set_system takes aperture_type, aperture_value, field_type, fields, "
     "wavelengths and primary_index together; missing: "
 )
-ALONE = "set_system needs the whole system, or ray_aiming alone."
+ALONE = "set_system needs the whole system, or ray_aiming or rim alone."
 
 
 @pytest.fixture

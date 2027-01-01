@@ -554,7 +554,7 @@ def test_verify_lens_forced_refused_check_stays_out_of_the_verdict(
         {},
     )
 
-    def refused(lens, system=None, at_least=None, beams=None):
+    def refused(lens, system=None, at_least=None, beams=None, rim=None):
         return report
 
     monkeypatch.setattr(design_verify, "verify_system", refused)

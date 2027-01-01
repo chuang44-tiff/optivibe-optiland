@@ -473,6 +473,7 @@ def _stand_in(session, monkeypatch, verdict, after_step=lambda: None):
             "iterations": 1,
             "stop_reason": "converged",
             "warnings": ["a"],
+            "floors": None,
         }
 
     monkeypatch.setattr(DesignSession, "optimize", optimize)

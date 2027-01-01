@@ -566,7 +566,7 @@ _SYSTEM_KEYS = (
     "aperture_rel_tol, aperture_type, aperture_value, field_grid, field_max_deg, "
     "field_max_mm, field_rel_tol, field_type, object_distance_mm, "
     "object_distance_rel_tol, primary_wavelength_um, "
-    "require_real_glass, wavelength_tol_um, wavelength_weights, wavelengths_um"
+    "require_real_glass, rim, wavelength_tol_um, wavelength_weights, wavelengths_um"
 )
 
 
@@ -699,3 +699,54 @@ def test_another_field_type_is_refused_with_the_four_names(tmp_path, raw, kind):
         f"system.field_type {kind!r} is outside the supported scope (field_type 'angle', "
         "'paraxial_image_height', 'object_height' or 'real_image_height')"
     )
+
+
+# --- system.rim ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("given", "margin", "ratio"),
+    [
+        ({"margin_mm": 0.5}, 0.5, 1.0),
+        ({"ratio": 0.9}, 0.0, 0.9),
+        ({"margin_mm": 0.5, "ratio": 0.9}, 0.5, 0.9),
+        ({"margin_mm": 0, "ratio": 0.9}, 0.0, 0.9),
+        ({"margin_mm": 0.5, "ratio": None}, 0.5, 1.0),
+    ],
+)
+def test_a_rim_is_given_by_one_number_or_both(tmp_path, raw, given, margin, ratio):
+    raw["system"]["rim"] = given
+    rim = _load(tmp_path, raw).system.rim
+    assert (rim.margin_mm, rim.ratio) == (margin, ratio)
+
+
+@pytest.mark.parametrize("absent", [True, False], ids=["absent", "null"])
+def test_no_rim_and_a_null_are_none(tmp_path, raw, absent):
+    if not absent:
+        raw["system"]["rim"] = None
+    assert _load(tmp_path, raw).system.rim is None
+
+
+@pytest.mark.parametrize(
+    ("given", "text"),
+    [
+        ("none", "system.rim: expected an object"),
+        (0.5, "system.rim: expected an object"),
+        ({"margin": 0.5}, "system.rim: unknown key"),
+        ({}, "system.rim: give margin_mm, ratio or both"),
+        ({"margin_mm": None, "ratio": None}, "give margin_mm, ratio or both"),
+        ({"margin_mm": "0.5"}, "system.rim.margin_mm: expected a number"),
+        ({"ratio": True}, "system.rim.ratio: expected a number"),
+        ({"margin_mm": -0.1}, "margin_mm must be at least 0"),
+        ({"ratio": 0}, "ratio must be above 0 and at most 1"),
+        ({"ratio": -0.5}, "ratio must be above 0 and at most 1"),
+        ({"ratio": 1.1}, "the clear part of the diameter, 0.9 for a rim of a tenth"),
+        ({"margin_mm": 0}, "is no rim"),
+        ({"margin_mm": 0, "ratio": 1}, "is no rim"),
+        ({"ratio": 1}, "is no rim"),
+    ],
+)
+def test_a_broken_rim_is_refused(tmp_path, raw, given, text):
+    raw["system"]["rim"] = given
+    with pytest.raises(ValueError, match=text):
+        _load(tmp_path, raw)

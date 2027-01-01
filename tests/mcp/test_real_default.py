@@ -283,6 +283,7 @@ def _off(session, lens) -> tuple[str, list[dict], list[dict]]:
     return handle, variables, [{"name": "f2", "target": f2}]
 
 
+@pytest.mark.usefixtures("first_pass_alone")
 def test_a_real_run_that_loses_rays_says_why(session, monkeypatch):
     """Mutations: the sentence left out; put after "restored"; the mode not passed."""
     lens = PetzvalLens()

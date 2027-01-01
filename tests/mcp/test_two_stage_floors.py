@@ -189,6 +189,8 @@ def _play(monkeypatch, *specs):
         )
 
     monkeypatch.setattr(ses, "optimize_and_verify", fake)
+    # these tests are about the first pass; the second has test_second_pass.py
+    monkeypatch.setattr(ses, "_second_budget", lambda *args, **kwargs: None)
     return log
 
 
@@ -377,6 +379,7 @@ def test_a_better_image_is_kept(session, monkeypatch):
     assert _light(result) == []
     assert [s["floors"] for s in result["stages"]] == ["light", "firm"]
     assert result["stages"][1] == {
+        "pass": 1,
         "floors": "firm",
         "kept": True,
         "stop_reason": "converged",
@@ -843,6 +846,7 @@ def test_the_shares_of_the_budget(session, monkeypatch):
 
 
 @pytest.mark.parametrize("stop", [False, True], ids=["run", "stopped"])
+@pytest.mark.usefixtures("first_pass_alone")
 def test_the_outcome_counts_the_optimizers_evaluations(
     session, monkeypatch, token, stop
 ):
@@ -1568,6 +1572,7 @@ def test_a_refusal_sends_no_run(linked, monkeypatch):
     ],
     ids=["default", "none", "no_merit"],
 )
+@pytest.mark.usefixtures("first_pass_alone")
 def test_other_calls_make_one_run_of_the_whole_budget(
     session, monkeypatch, floors, merit
 ):

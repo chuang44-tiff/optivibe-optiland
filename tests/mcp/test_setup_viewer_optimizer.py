@@ -82,6 +82,7 @@ RUN_KEYS = [
     "readback",
     "restored",
     "run_time_s",
+    "second_pass",
     "stop_reason",
     "trail",
     "verdict",
@@ -111,7 +112,10 @@ def session(tmp_path):
 
 
 def _published(monkeypatch, session):
-    """What the session publishes, steps apart: their number depends on time."""
+    """What the session hands to ``publish``, with or without a window.
+
+    The steps are left out: their number depends on time.
+    """
     events: list = []
     monkeypatch.setattr(session._watch, "publish", events.append)
     return lambda: [
@@ -125,8 +129,17 @@ def _heads(result):
     return [w.split(":")[0] for w in result["warnings"]]
 
 
-def _events_of_a_run(tool, *states):
-    return [("run", tool, state) for state in states] + [("call", tool, None)]
+_SETUP = ("setup", None, None)
+
+
+def _events_of_a_run(tool, *inside):
+    return [
+        ("run", tool, "start"),
+        *inside,
+        ("run", tool, "end"),
+        ("lens", tool, None),
+        ("call", tool, None),
+    ]
 
 
 # -- what the shared build gives optimize, its dry run and a ramp --------------
@@ -173,7 +186,8 @@ def test_a_run_answers_as_before(session, monkeypatch, floors, heads):
     result = session.optimize(handle, RIM_THICK, RIM_F2, floors=floors, maxiter=5)
     json.dumps(result, allow_nan=False)
     assert sorted(result) == RUN_KEYS and _heads(result) == heads
-    assert events() == _events_of_a_run("optimize", "start", "check", "end")
+    check = ("run", "optimize", "check")
+    assert events() == _events_of_a_run("optimize", _SETUP, check)
 
 
 @pytest.mark.parametrize(
@@ -203,7 +217,7 @@ def test_a_ramp_says_the_left_out_edge_of_its_steps(
     json.dumps(result, allow_nan=False)
     assert sorted(result) == RAMP_KEYS and _heads(result) == heads
     assert [row["outcome"] for row in result["steps"]] == ["accepted"] * 2
-    assert events() == _events_of_a_run("ramp_aperture", "start", "end")
+    assert events() == _events_of_a_run("ramp_aperture", _SETUP, _SETUP)  # per step
 
 
 def test_a_ramp_of_one_step_says_the_broken_start_once(session):

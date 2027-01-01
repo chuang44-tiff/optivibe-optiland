@@ -1011,10 +1011,22 @@ def test_the_lost_warning_is_neither_cut_nor_counted(
 
 
 def test_a_file_without_links_is_read_as_today(session, tmp_path):
-    """Red: the gaps set without links."""
-    data = _absolute(10.0).to_dict()
-    data["pickups"] = []
-    path = _write(tmp_path, data)
+    """Red: the gaps set without links.
+
+    The lens agrees with its positions; one that does not is in
+    test_old_json_gaps.py.
+    """
+    built = Optic()
+    add = built.surfaces.add
+    add(index=0, thickness=np.inf)
+    add(index=1, thickness=5.0, radius=60.0, material="N-BK7")
+    add(index=2, thickness=3.0, radius=-60.0)
+    add(index=3, thickness=52.0, is_stop=True)
+    add(index=4)
+    _system(built)
+    for surface in built.surfaces:
+        surface.geometry.cs.z = surface.geometry.cs.z + 10.0
+    path = _write(tmp_path, built.to_dict())
 
     answer = session.load_lens(path=path)
     lens = session._get(answer["handle"])

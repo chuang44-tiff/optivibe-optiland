@@ -25,9 +25,12 @@ from optivibe_optiland.design.criteria import SCALAR_METRICS, Criterion, SystemS
 from optivibe_optiland.design.fold import FOLD_FIX, fold_note
 from optivibe_optiland.design.result import on_numpy
 from optivibe_optiland.design.verify import (
+    Rim,
     _air_gaps,
     _glass_slabs,
     _reflective,
+    _stop_gaps,
+    _stop_glass,
     field_within_tolerance,
     in_air,
     object_distance,
@@ -40,7 +43,7 @@ if TYPE_CHECKING:
     from optiland.optic import Optic
     from optiland.rays import RealRays
 
-    from optivibe_optiland.design.result import SystemReport
+    from optivibe_optiland.design.result import AirSpace, SystemReport
 
 __all__ = [
     "Measurement",
@@ -1147,12 +1150,18 @@ def _refuse_reflective(lens: Optic) -> None:
         )
 
 
-def _spaces(lens: Optic) -> list[tuple[int, int]]:
-    """The air spaces of ``verify_system``; refused when there is none."""
+def _spaces(lens: Optic, rim: Rim | None = None) -> list[tuple[int, int]]:
+    """The air spaces of ``verify_system``; refused when there is none.
+
+    With a mounting rim a free stop beside a glass makes one, too.
+    """
     _refuse_reflective(lens)
     gaps = _air_gaps(lens)
+    if rim is not None:
+        gaps = gaps + _stop_gaps(lens)
     if not gaps:
-        raise MetricRefused("the lens has no air space between two elements")
+        more = "" if rim is None else " and no free stop beside a glass"
+        raise MetricRefused(f"the lens has no air space between two elements{more}")
     return gaps
 
 
@@ -1191,37 +1200,75 @@ def _min_center_air(lens: Optic) -> tuple[float, str]:
     )
 
 
-def _min_edge_air(lens: Optic, report: SystemReport | None) -> tuple[float, str]:
-    """Return the smallest air at the edge between two elements, as verify reads it."""
-    _spaces(lens)  # refused before any trace
-    report = _traced(lens, report)
-    for space in report.air_spaces:
+def _rim_basis(rim: Rim) -> str:
+    """The words of a basis for a mounting rim."""
+    margin = f"beam + {rim.margin_mm:g} mm"
+    ratio = f"beam / {rim.ratio:g}"
+    if rim.ratio == 1.0:
+        return f"at a rim of {margin}"
+    if rim.margin_mm == 0.0:
+        return f"at a rim of {ratio}"
+    return f"at a rim of the larger of {margin} and {ratio}"
+
+
+def _air_name(lens: Optic, space: AirSpace, stops: Sequence[AirSpace]) -> str:
+    """Which two surfaces the air of ``space`` lies between.
+
+    ``stops`` are the spaces of the report that lie at a free stop.
+    """
+    stop = lens.surfaces.stop_index
+    if space in stops:
+        glass = _stop_glass(space, stop)
+        return f"the free stop at surface {stop} and the glass of surface {glass}"
+    over = _over_stop(lens, space.first, space.last)
+    return f"surfaces {space.first} and {space.last}{over}"
+
+
+def _min_edge_air(
+    lens: Optic, report: SystemReport | None, rim: Rim | None
+) -> tuple[float, str]:
+    """Return the smallest air at the edge, as verify reads it.
+
+    It is the air between two elements, and with a mounting rim also the distance
+    of a free stop to the glass next to it.
+    """
+    _spaces(lens, rim)  # refused before any trace
+    report = _traced(lens, report, rim)
+    spaces = (*report.air_spaces, *report.stop_spaces)
+    for space in spaces:
         if space.edge_mm is None:
+            name = f"air space s{space.first}-s{space.last}"
+            if rim is not None:
+                name = f"air between {_air_name(lens, space, report.stop_spaces)}"
             raise MetricRefused(
-                f"air space s{space.first}-s{space.last} has no edge and could be "
-                "the smallest; see verify_lens"
+                f"{name} has no edge and could be the smallest; see verify_lens"
             )
-    space = min(report.air_spaces, key=lambda s: s.edge_mm)
+    space = min(spaces, key=lambda s: s.edge_mm)
+    name = _air_name(lens, space, report.stop_spaces)
+    if rim is not None:
+        return space.edge_mm, (
+            f"air between {name} at {space.height_mm:.3f} mm, {_rim_basis(rim)}"
+        )
     return space.edge_mm, (
-        f"air between surfaces {space.first} and {space.last}"
-        f"{_over_stop(lens, space.first, space.last)} at semi-diameter "
-        f"{space.height_mm:.3f} mm, the smaller beam of the two surfaces; the "
-        "elements can be larger"
+        f"air between {name} at semi-diameter {space.height_mm:.3f} mm, the smaller "
+        "beam of the two surfaces; the elements can be larger"
     )
 
 
-def _traced(lens: Optic, report: SystemReport | None) -> SystemReport:
+def _traced(lens: Optic, report: SystemReport | None, rim: Rim | None) -> SystemReport:
     """Return the system report with a trace; refused when the trace failed."""
     if report is None:
-        report = verify_system(lens)
+        report = verify_system(lens, rim=rim)
     if not any(c.name == "trace" and c.verdict == "pass" for c in report.checks):
         raise MetricRefused(report.why)
     return report
 
 
-def _min_edge_glass(lens: Optic, report: SystemReport | None) -> tuple[float, str]:
+def _min_edge_glass(
+    lens: Optic, report: SystemReport | None, rim: Rim | None
+) -> tuple[float, str]:
     """Return the smallest of the glass edges of verify, and where it was read."""
-    report = _traced(lens, report)
+    report = _traced(lens, report, rim)
     if not report.glass_edges:
         raise MetricRefused("the lens has no glass")
     for edge in report.glass_edges:
@@ -1231,9 +1278,13 @@ def _min_edge_glass(lens: Optic, report: SystemReport | None) -> tuple[float, st
                 "could be the thinnest; see verify_lens"
             )
     thinnest = min(report.glass_edges, key=lambda e: e.edge_mm)
+    words = (
+        "of the beam, a mounting rim is not included"
+        if rim is None
+        else _rim_basis(rim)
+    )
     return thinnest.edge_mm, (
-        f"edge of the element at surface {thinnest.surface}, {thinnest.where}; of "
-        "the beam, a mounting rim is not included"
+        f"edge of the element at surface {thinnest.surface}, {thinnest.where}; {words}"
     )
 
 
@@ -1268,7 +1319,8 @@ def measure(
         lens: The lens to measure.
         criterion: The row to measure; its ``field_fraction`` (a fraction of the brief's
             full field), ``sample`` and ``comparator`` select what is measured.
-        system: The task's system definition (full field, wavelength weights).
+        system: The task's system definition (full field, wavelength weights,
+            and, for the two edge metrics without a report, the mounting rim).
         report: What ``verify_system`` gave for this very lens, unchanged since.
             Only ``min_edge_glass_mm`` and ``min_edge_air_mm`` read it, and
             ``None`` makes them call ``verify_system`` themselves.
@@ -1285,10 +1337,10 @@ def measure(
             note = fold_note(lens)
             if note is not None:
                 return Measurement(None, "", note, fix=FOLD_FIX)
-        if metric == "min_edge_glass_mm":
-            return _finish(*_min_edge_glass(lens, report))
-        if metric == "min_edge_air_mm":
-            return _finish(*_min_edge_air(lens, report))
+        if metric in ("min_edge_glass_mm", "min_edge_air_mm"):
+            rim = system.rim if report is None else report.rim
+            fn = _min_edge_glass if metric == "min_edge_glass_mm" else _min_edge_air
+            return _finish(*fn(lens, report, rim))
         if metric == "min_center_glass_mm":
             return _finish(*_min_center_glass(lens))
         if metric == "min_center_air_mm":
