@@ -9,6 +9,11 @@ refocus. This module takes arguments that are already validated, builds the
 what is done so far, and returns numbers that all pass
 ``json.dumps(..., allow_nan=False)``: a value that is not finite is None.
 
+Every trial has all errors drawn for it: the index and the Abbe error of one
+glass stand together (see :class:`_KeepsOtherOffset`), and element moves are
+applied behind the surface errors they would be lost under (see
+:class:`_EveryError`).
+
 A zoom is toleranced as one built lens: with the lenses of its positions the
 runners build Optiland's ``MultiConfigTolerancing``, which applies every
 tolerance with the same deviation to all of them. Each operand then stands on
@@ -35,6 +40,7 @@ import numpy as np
 import optiland.backend as be
 from optiland import operand_registry
 from optiland.distribution import SobolDistribution
+from optiland.materials.offset import OffsetMaterial
 from optiland.multiconfig import MultiConfiguration
 from optiland.optimization.operand import Operand
 from optiland.paraxial_path import (
@@ -50,6 +56,12 @@ from optiland.tolerancing.multiconfig import (
 )
 from optiland.tolerancing.registry import tolerance_registry
 from optiland.tolerancing.sensitivity_analysis import SensitivityAnalysis
+from optiland.tolerancing.types.element import ElementTolerance
+from optiland.tolerancing.types.material import AbbeTolerance, IndexTolerance
+from optiland.tolerancing.types.surface import (
+    SurfaceDecenterTolerance,
+    SurfaceTiltTolerance,
+)
 
 from optivibe_optiland.design.metrics import (
     MetricRefused,
@@ -64,12 +76,25 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
 
     from optiland.optic import Optic
+    from optiland.tolerancing.base import BasePerturbation
+    from optiland.tolerancing.tolerance import Tolerance
 
 _PERCENTILES = (50, 90, 98)
 # The tolerance types whose error is sized over a surface's semi-aperture.
 FORM_TYPES = ("fringes", "irregularity")
 # The tolerance types that make one side of the picture worse and the other better.
 SIDE_TYPES = ("surface_tilt", "surface_decenter", "element_tilt", "element_decenter")
+# The types of which a second error on one surface (and axis) takes the first away.
+_ONCE_TYPES = (
+    "radius",
+    "fringes",
+    "conic",
+    "thickness",
+    "index",
+    "abbe",
+    "surface_decenter",
+    "surface_tilt",
+)
 # Rays of the pattern every rms_spot_size operand of one color is traced on.
 _SPOT_RAYS = 1024
 # A summed ray-slope variance at or under this is a collimated or empty bundle.
@@ -330,12 +355,114 @@ class _NearObject:
         super().reset()
 
 
-class Tolerancing(_NearObject, OptilandTolerancing):
-    """Optiland's ``Tolerancing``, with :class:`_NearObject`."""
+class _KeepsOtherOffset:
+    """An error of a glass that keeps the other error of the same glass.
+
+    Optiland's index and Abbe types each set the glass from the nominal one and
+    their own offset. These set it from the nominal glass and both offsets, so
+    the two stand together and neither is counted twice. They can go once the
+    two types of Optiland do that.
+    """
+
+    def apply(self, delta: float) -> None:
+        """Offset the nominal glass by ``delta`` and by the other error on it.
+
+        Args:
+            delta: The deviation of this tolerance's quantity.
+        """
+        now = self.surface.material_post
+        offsets = {"delta_nd": 0.0, "delta_vd": 0.0}
+        if isinstance(now, OffsetMaterial) and now.material is self.nominal:
+            offsets = {"delta_nd": now.delta_nd, "delta_vd": now.delta_vd}
+        offsets[self.offset] = delta
+        glass = self.nominal
+        if any(offsets.values()):
+            glass = OffsetMaterial(self.nominal, **offsets)
+        self.optic.updater.set_material(glass, self.surface_number)
+
+    def reset(self) -> None:
+        """Take this error off the glass; the other one stays."""
+        self.apply(0.0)
 
 
-class MultiConfigTolerancing(_NearObject, OptilandMultiConfigTolerancing):
-    """Optiland's ``MultiConfigTolerancing``, with :class:`_NearObject`."""
+class _IndexTolerance(_KeepsOtherOffset, IndexTolerance):
+    """Optiland's ``IndexTolerance``, with :class:`_KeepsOtherOffset`."""
+
+
+class _AbbeTolerance(_KeepsOtherOffset, AbbeTolerance):
+    """Optiland's ``AbbeTolerance``, with :class:`_KeepsOtherOffset`."""
+
+
+_GLASS_TYPES = {"index": _IndexTolerance, "abbe": _AbbeTolerance}
+# The errors that set a position or an angle of one surface to nominal plus theirs.
+_SURFACE_MOVES = (SurfaceDecenterTolerance, SurfaceTiltTolerance)
+
+
+def _member(perturbation: BasePerturbation) -> Any:
+    """Return the tolerance type, on a zoom that of the first position."""
+    kind = getattr(perturbation, "type", None)
+    return getattr(kind, "members", (kind,))[0]
+
+
+class _EveryError:
+    """Have every error of a trial in the build, whatever the order of the list.
+
+    A surface decenter or tilt sets its value to nominal plus its own, and an
+    element move adds to what is there. So the moves of elements are applied
+    last where one of them would otherwise be lost under a surface error.
+    """
+
+    def add_tolerance(
+        self, tolerance_type: str, *args: Any, **kwargs: Any
+    ) -> Tolerance:
+        """Add a tolerance; an index or Abbe error keeps the other one.
+
+        Args:
+            tolerance_type: The registered tolerance type.
+            *args: What Optiland's ``add_tolerance`` takes.
+            **kwargs: The same.
+
+        Returns:
+            The new tolerance.
+        """
+        tolerance = super().add_tolerance(tolerance_type, *args, **kwargs)
+        own = _GLASS_TYPES.get(tolerance_type)
+        if own is None:
+            return tolerance
+        members = getattr(tolerance.type, "members", None)
+        if members is None:
+            tolerance.type = own(tolerance.type.optic, tolerance.type.surface_number)
+        else:
+            members[:] = [own(one.optic, one.surface_number) for one in members]
+        return tolerance
+
+    def ordered_perturbations(self) -> list[BasePerturbation]:
+        """Return the perturbations in the order they are applied.
+
+        Returns:
+            Optiland's list by phase. When a surface decenter or tilt stands in
+            it behind a move of an element that holds its surface, all element
+            moves are at its end, in their order.
+        """
+        ordered = super().ordered_perturbations()
+        moved: set[int] = set()
+        for perturbation in ordered:
+            kind = _member(perturbation)
+            if isinstance(kind, ElementTolerance):
+                moved.update(range(kind.element.first, kind.element.last + 1))
+            elif isinstance(kind, _SURFACE_MOVES) and kind.surface_number in moved:
+                return sorted(
+                    ordered, key=lambda p: isinstance(_member(p), ElementTolerance)
+                )
+        return ordered
+
+
+class Tolerancing(_NearObject, _EveryError, OptilandTolerancing):
+    """Optiland's ``Tolerancing``, with :class:`_NearObject`, :class:`_EveryError`."""
+
+
+class MultiConfigTolerancing(_NearObject, _EveryError, OptilandMultiConfigTolerancing):
+    """Optiland's ``MultiConfigTolerancing``, with the two of :class:`Tolerancing`."""
 
 
 class RefocusCompensator:
@@ -521,6 +648,53 @@ def place_tolerances(
         }
     )
     return len(tolerancing.perturbations), empty, form
+
+
+def overwritten_errors(
+    optic: Optic,
+    tolerances: list[dict],
+    table: dict[str, dict] | None,
+    table_surfaces: list[int] | None,
+) -> list[tuple[int, list[tuple[str, str]]]]:
+    """Find the errors of which only one would be in a build.
+
+    Radius and fringes both set the radius of a surface, and each type of
+    :data:`_ONCE_TYPES` sets its value from the nominal one, so of two on one
+    surface (and axis) the later takes the earlier one away. The list is the one
+    after placing and replacing.
+
+    Args:
+        optic: A lens copy.
+        tolerances: Validated tolerance rows (see :func:`_build`).
+        table: Tolerance type to its limits, or None for no table.
+        table_surfaces: The surfaces the table is restricted to, None for all.
+
+    Returns:
+        One entry per surface (and axis) with more than one such error, in the
+        order of the list: the surface, and per error where it was given
+        (``tolerances[i]`` or ``table.<type>``) and its type.
+    """
+    parts = [
+        (f"tolerances[{i}]", row["type"], row.get("surface_number"), row.get("axis"))
+        for i, row in enumerate(tolerances)
+    ]
+    # a part of a table stands once for a type, so only these two can meet another
+    curved = ("radius", "fringes")
+    if table and set(curved) & set(table):
+        tolerancing = Tolerancing(optic)
+        _add_tolerances(tolerancing, tolerances, table, table_surfaces, None)
+        parts += [
+            (f"table.{kind}", kind, p.type.surface_number, None)
+            for p in tolerancing.perturbations[len(tolerances) :]
+            for kind in curved
+            if isinstance(p.type, tolerance_registry.get(kind))
+        ]
+    found: dict[tuple, list[tuple[str, str]]] = {}
+    for where, kind, surface, axis in parts:
+        if kind in _ONCE_TYPES:
+            quantity = "radius" if kind == "fringes" else kind
+            found.setdefault((surface, quantity, axis), []).append((where, kind))
+    return [(key[0], errors) for key, errors in found.items() if len(errors) > 1]
 
 
 def _read_back(tolerancing: Tolerancing) -> dict[str, Any]:
@@ -1463,8 +1637,7 @@ def run_inverse(
         "run_time_s": _finite(clock() - started),
         "sided_limits": any(
             # a zoom wraps the type: its members are those of the positions
-            isinstance(getattr(one.type, "members", (one.type,))[0], sided)
-            and row["reason"] is None
+            isinstance(_member(one), sided) and row["reason"] is None
             for one, row in zip(whole, rows, strict=False)
         ),
     }

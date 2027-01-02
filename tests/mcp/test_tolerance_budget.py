@@ -55,6 +55,8 @@ ALL_TYPES = {
     "index": 0.0005,
     "abbe": 0.1,
 }
+# a Monte Carlo refuses radius and fringes on one surface
+DRAWN_TYPES = {kind: size for kind, size in ALL_TYPES.items() if kind != "fringes"}
 
 # 13 rows on the Cooke triplet: three blocks of the sensitivity run
 THIRTEEN = [
@@ -187,9 +189,14 @@ def test_all_twelve_types_are_placed_as_optiland_places_them(session, monkeypatc
     handle = session.load_lens(sample="DoubleGauss")["handle"]
     expected = _optiland_labels(session._get(handle), ALL_TYPES)
     assert len(expected) == 118
-    drawn = _mc(session, handle, table=ALL_TYPES, trials=1)
-    assert _labels(drawn) == expected
-    assert drawn["tolerances_total"] == 118
+    without_fringes = _optiland_labels(session._get(handle), DRAWN_TYPES)
+    assert len(without_fringes) == 108
+    drawn = _mc(session, handle, table=DRAWN_TYPES, trials=1)
+    assert _labels(drawn) == without_fringes
+    assert drawn["tolerances_total"] == 108
+    fringes = {"fringes": ALL_TYPES["fringes"]}
+    formed = _mc(session, handle, table=fringes, trials=1)
+    assert _labels(formed) == _optiland_labels(session._get(handle), fringes)
     token = _Token()
     token.cancelled = True
     monkeypatch.setattr(sess, "_new_cancel_token", lambda: token)
@@ -818,20 +825,21 @@ def test_the_list_holds_200_counted_after_replacing(session, cooke, monkeypatch)
     token = _Token()
     token.cancelled = True
     monkeypatch.setattr(sess, "_new_cancel_token", lambda: token)
-    thickness = THIRTEEN[6:7]
+    # an irregularity may be given twice, and no table part here has its label
+    filler = [{"type": "irregularity", "surface": 1, "limit": 0.2}]
     for call in (_sens, _mc):
-        plain = call(session, cooke, tolerances=thickness * 200)
+        plain = call(session, cooke, tolerances=filler * 200)
         assert plain["tolerances_total"] == 200
-        filled = call(session, cooke, tolerances=thickness * 194, table=_GOOD)
+        filled = call(session, cooke, tolerances=filler * 194, table=_GOOD)
         assert filled["tolerances_total"] == 200
         # 199 rows and 6 from the table are 205; 5 rows replace, 200 are left
-        replacing = [*THIRTEEN[:5], *thickness * 194]
+        replacing = [*THIRTEEN[:5], *filler * 194]
         assert (
             call(session, cooke, tolerances=replacing, table=_GOOD)["tolerances_total"]
             == 200
         )
         with pytest.raises(ValueError) as info:
-            call(session, cooke, tolerances=thickness * 195, table=_GOOD)
+            call(session, cooke, tolerances=filler * 195, table=_GOOD)
         assert _code(info) == "out_of_range" and "201" in str(info.value)
 
 
@@ -884,7 +892,7 @@ def test_a_table_is_placed_on_copies_and_the_lens_is_unchanged(
 
     monkeypatch.setattr(tolerance, "Tolerancing", Spy)
     _sens(session, cooke, table=ALL_TYPES, table_surfaces=[1], top=3)
-    _mc(session, cooke, table=ALL_TYPES)
+    _mc(session, cooke, table=DRAWN_TYPES)
     assert built and all(optic is not lens for optic in built)
     assert session._get(cooke) is lens
     assert json.dumps(lens.to_dict(), sort_keys=True, default=str) == before

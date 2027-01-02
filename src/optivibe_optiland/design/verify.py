@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from optiland.optic import Optic
+    from optiland.surfaces import Surface
 
     from optivibe_optiland.design.criteria import SystemSpec
 
@@ -372,6 +373,34 @@ def _bundle_state(rays: object) -> tuple[np.ndarray, np.ndarray, bool]:
     return alive, clipped, bool(bad.any())
 
 
+def _fills_its_aperture(surface: Surface) -> bool:
+    """Whether a surface has a height everywhere inside its own aperture.
+
+    Args:
+        surface: The surface, which is not modified.
+
+    Returns:
+        True when the height is finite at every point of a grid over the
+        aperture that the aperture contains. False when it is not, and when this
+        cannot be shown: no finite extent, no point inside, or an error.
+    """
+    try:
+        aperture, extent = surface.aperture, [float(v) for v in surface.aperture.extent]
+        if not np.isfinite(extent).all():
+            return False
+        grid = np.meshgrid(np.linspace(*extent[:2], 65), np.linspace(*extent[2:], 65))
+        x, y = (values.ravel() for values in grid)
+        inside = np.asarray(be.to_numpy(aperture.contains(be.array(x), be.array(y))))
+        inside = inside.astype(bool)
+        if not inside.any():
+            return False
+        with np.errstate(all="ignore"):
+            z = _arr(surface.geometry.sag(be.array(x[inside]), be.array(y[inside])))
+        return bool(np.isfinite(z).all())
+    except Exception:  # lost is the safe answer
+        return False
+
+
 def lost_rays(lens: Optic) -> np.ndarray:
     """Say which rays of the trace just run on a lens are lost.
 
@@ -379,6 +408,12 @@ def lost_rays(lens: Optic) -> np.ndarray:
     intensity is 0 on a surface is cut by an aperture, from there on and for good,
     whatever becomes of it behind. A ray that is not cut and has a position, a
     direction, a path length or an intensity that is not finite is lost.
+
+    A ray that becomes 0 on a surface where it has no position has missed that
+    surface. It is cut only when the surface has a height everywhere inside its
+    own aperture, so that the glass fills the opening, and lost when it has not
+    or this cannot be read. So a ray for which Optiland's step-by-step search for
+    the crossing fails, on a surface with such a height, counts as cut.
 
     The record is that of the last trace on the lens, so this is asked directly
     behind the trace it is about.
@@ -404,7 +439,11 @@ def lost_rays(lens: Optic) -> np.ndarray:
     cut = lost.copy()
     for surface in recorded:
         values = np.array([_arr(getattr(surface, name)) for name in names])
-        cut |= values[-1] == 0
+        stopped = values[-1] == 0
+        missed = stopped & ~cut & ~lost & ~np.isfinite(values[:3]).all(axis=0)
+        if missed.any() and not _fills_its_aperture(surface):
+            lost |= missed
+        cut |= stopped & ~lost
         lost |= ~cut & ~np.isfinite(values).all(axis=0)
     return lost
 

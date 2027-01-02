@@ -3,7 +3,8 @@
 The lens is a plano-convex one in air (index 1.7, back radius -10): a ray higher
 than ``LIMIT`` on its back is totally reflected there, and one higher than the
 radius misses the sphere. A failed ray has no position on the next surface, so an
-aperture there takes it for a clipped one.
+aperture there takes it for a clipped one. The aperture of the missed surface
+itself does so too; ``curved`` is the lens for that.
 
 The mutations these catch are named at each test.
 """
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import json
 import math
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,6 +23,10 @@ import pytest
 from optiland.fileio import load_optiland_file, save_optiland_file
 from optiland.materials import IdealMaterial
 from optiland.optic import Optic
+from optiland.physical_apertures.offset_radial import OffsetRadialAperture
+from optiland.physical_apertures.radial import RadialAperture
+from optiland.physical_apertures.rectangular import RectangularAperture
+from optiland.physical_apertures.spider import SpiderAperture
 from optiland.samples.microscopes import UVReflectingMicroscope
 from optiland.samples.telescopes import HubbleTelescope
 
@@ -68,6 +74,35 @@ def plano(height, apertures=None, wavelengths=(WAVE,), aiming=None):
     lens.updater.image_solve()
     if aiming:
         lens.ray_tracer.set_aiming(aiming)
+    return lens
+
+
+def curved(
+    radius, aperture=None, field=0.0, surface=2, beam=11.0, gap=3.0, coefficients=None
+):
+    """A thick lens with a plane back: ``radius`` is its front, ``surface`` 1 or
+    2, which has ``aperture``, an aperture or a radius. The plane stop stands
+    ``gap`` before it, or behind it when the front is surface 1."""
+    front = {"radius": radius, "thickness": 8.0, "material": IdealMaterial(1.5)}
+    if aperture is not None:
+        front["aperture"] = (
+            RadialAperture(aperture) if np.isscalar(aperture) else aperture
+        )
+    if coefficients:
+        front.update(surface_type="even_asphere", coefficients=list(coefficients))
+    plane = {"radius": np.inf, "thickness": 5.0}
+    if surface == 1:
+        rows = [front, {**plane, "is_stop": True}]
+    else:
+        rows = [{**plane, "thickness": gap, "is_stop": True}, front, plane]
+    lens = Optic()
+    rows = [{"radius": np.inf, "thickness": np.inf}, *rows, {}]
+    for k, row in enumerate(rows):
+        lens.surfaces.add(index=k, **row)
+    lens.set_aperture("EPD", 2.0 * beam)
+    lens.fields.set_type("angle")
+    lens.fields.add(y=field)
+    lens.wavelengths.add(WAVE, is_primary=True)
     return lens
 
 
@@ -122,6 +157,205 @@ def test_a_ray_that_misses_a_surface_outside_its_aperture_hits_the_mount(nudge):
         assert design_verify.lost_rays(lens).sum() == count
     assert (radii > LIMIT).sum() == 342
     assert ((radii > LIMIT) & (radii <= 9)).sum() == 144
+
+
+def _lost(lens, hy=0.0):
+    lens.trace(0.0, hy, WAVE, 12, "hexapolar")
+    return design_verify.lost_rays(lens)
+
+
+def _past(beam=11.0, radius=7.0):
+    """The rays of a parallel beam on the axis that run past a sphere."""
+    return _radii() * beam > radius
+
+
+# mutations: the question left out; its answer turned round
+@_NUDGES
+@pytest.mark.parametrize("radius", [7.0, -7.0])
+def test_a_missed_ray_is_lost_when_the_surface_ends_inside_its_aperture(radius, nudge):
+    lost = _lost(curved(radius, 50.0, beam=11.0 * nudge))
+    assert lost.tolist() == _past().tolist()
+    assert lost.sum() == 300
+    for aperture in (6.9, 5.0):  # the glass fills the opening: the mount stops them
+        assert not _lost(curved(radius, aperture, beam=11.0 * nudge)).any()
+
+
+# mutation: the question asked from surface 2 on
+@pytest.mark.parametrize("radius", [7.0, -7.0])
+def test_the_first_surface_is_asked_too(radius):
+    lost = _lost(curved(radius, 50.0, surface=1))
+    assert lost.tolist() == _past().tolist()
+
+
+# mutation: lost whenever a ray misses
+@pytest.mark.parametrize("field", [60.0, -60.0])
+def test_a_wide_angle_beam_past_a_glass_that_fills_its_aperture_is_cut(field):
+    for aperture, count in ((19.0, 0), (50.0, _radii().size)):
+        lens = curved(20.0, aperture, field=field, beam=18.0, gap=14.0)
+        lost = _lost(lens, 1.0)
+        assert not np.isfinite(be.to_numpy(lens.surfaces[2].x)).any()  # all miss
+        assert lost.sum() == count
+
+
+# mutation: the grid without its ends
+@pytest.mark.parametrize("aperture", [1e5, 7.001])
+def test_an_aperture_wider_than_the_glass_does_not_cut(aperture):
+    assert _lost(curved(7.0, aperture)).tolist() == _past().tolist()
+
+
+# mutations: the height asked in the whole square, not inside the aperture; 33 points
+# a side
+@pytest.mark.parametrize(
+    ("aperture", "ends"),
+    [
+        (RectangularAperture(-4.5, 4.5, -4.5, 4.5), False),  # corners at 6.4
+        (RectangularAperture(-6.0, 6.0, -6.0, 6.0), True),  # corners at 8.5
+        (OffsetRadialAperture(3.0, 0.0, 0.0, 9.0), True),  # reaches over the rim
+        # reaches 7.03; 33 points a side see 6.97 only
+        (OffsetRadialAperture(3.0, 0.0, 2.85, 2.85), True),
+        (OffsetRadialAperture(3.0, 0.0, 0.0, 3.0), False),
+        (RadialAperture(6.0, 2.0), False),  # its square has corners without a height
+    ],
+    ids=[
+        "rectangle",
+        "wide rectangle",
+        "circle over",
+        "circle just over",
+        "circle inside",
+        "ring",
+    ],
+)
+def test_apertures_of_other_forms_are_asked_where_they_open(aperture, ends):
+    lost = _lost(curved(7.0, aperture))
+    assert lost.tolist() == (_past() & ends).tolist()
+
+
+def test_a_second_kind_of_surface_is_asked_the_same_way():
+    for aperture, ends in ((6.9, False), (50.0, True)):
+        lens = curved(7.0, aperture, coefficients=(0.0, 1e-5))
+        lost = _lost(lens)
+        missed = ~np.isfinite(be.to_numpy(lens.surfaces[2].x))
+        assert missed.sum() == 300
+        assert lost.tolist() == (missed & ends).tolist()
+
+
+def _stand_in(aperture, sag=None):
+    """A surface whose height is 0 for every input, unless ``sag`` is given."""
+    sag = sag or (lambda x, y: np.zeros_like(x))
+    return SimpleNamespace(aperture=aperture, geometry=SimpleNamespace(sag=sag))
+
+
+def _refuse(*args):
+    raise RuntimeError("cannot be read")
+
+
+def _inside_only(x, y):
+    if np.any(np.hypot(x, y) > 5.0):
+        _refuse()
+    return np.zeros_like(x)
+
+
+class _NoExtent:
+    @property
+    def extent(self):
+        _refuse()
+
+
+# mutations: isfinite(extent), inside.any(), the except, errstate taken out
+@pytest.mark.parametrize(
+    "surface",
+    [
+        lambda: _stand_in(SpiderAperture(1.0, 3)),
+        lambda: _stand_in(RadialAperture(5.0) - RadialAperture(5.0)),  # empty
+        lambda: _stand_in(_NoExtent()),
+        lambda: _stand_in(RadialAperture(5.0), _refuse),
+        lambda: curved(7.0, 50.0).surfaces[2],
+    ],
+    ids=["spider", "empty", "no extent", "no height", "r 50 on R 7"],
+)
+def test_what_cannot_be_shown_to_fill_the_aperture_does_not(surface):
+    surface = surface()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert design_verify._fills_its_aperture(surface) is False
+    assert [str(w.message) for w in caught] == []
+
+
+# mutation: the height asked at every point and indexed afterwards
+def test_the_height_is_asked_inside_the_aperture_only():
+    surface = _stand_in(RadialAperture(5.0), _inside_only)
+    assert design_verify._fills_its_aperture(surface) is True
+
+
+def _clipping_lens():
+    return plano(OVER, {3: 5.7})
+
+
+def _reflecting_own_aperture():
+    return plano(OVER, {3: 50.0})
+
+
+def _reflecting_aperture_behind():
+    return plano(OVER, {4: 50.0})
+
+
+# mutations: asked for every ray that is 0; ~cut left out; ~lost left out
+def test_the_surface_is_asked_only_about_a_ray_that_first_stops_without_a_position(
+    monkeypatch,
+):
+    monkeypatch.setattr(design_verify, "_fills_its_aperture", _refuse)
+    for make, count in (
+        (_clipping_lens, 0),
+        (_reflecting_own_aperture, 72),
+        (_reflecting_aperture_behind, 72),
+    ):
+        lens = make()
+        _trace(lens)
+        assert design_verify.lost_rays(lens).sum() == count
+    cut = _made()
+    cut.surfaces[1].intensity[1] = 0.0
+    cut.surfaces[2].intensity[1] = 0.0
+    cut.surfaces[2].x[1] = math.nan
+    assert design_verify.lost_rays(cut).tolist() == [False, False]
+    lost = _made()
+    lost.surfaces[1].L[1] = math.nan
+    lost.surfaces[2].intensity[1] = 0.0
+    lost.surfaces[2].x[1] = math.nan
+    assert design_verify.lost_rays(lost).tolist() == [False, True]
+
+
+# mutations: x and y asked only; isnan in place of isfinite
+@pytest.mark.parametrize(("name", "value"), [("z", math.nan), ("x", math.inf)])
+def test_any_of_the_three_coordinates_without_a_value_is_no_position(name, value):
+    lens = _made(**{name: (1, 1, value)})
+    lens.surfaces[1].intensity[1] = 0.0  # a record made by hand has no aperture
+    assert design_verify.lost_rays(lens).tolist() == [False, True]
+
+
+# mutation: be.array left out
+def test_both_backends_see_the_same_rays_miss(set_test_backend):
+    assert _lost(curved(7.0, 50.0)).tolist() == _past().tolist()
+    assert not _lost(curved(7.0, 6.9)).any()
+    # this aperture takes arrays of the backend only
+    assert not _lost(curved(7.0, OffsetRadialAperture(3.0, 0.0, 0.0, 3.0))).any()
+
+
+# mutation: the question left out
+def test_the_check_and_the_image_numbers_see_a_missed_ray():
+    lens = curved(7.0, 50.0)
+    report = verify_system(lens)
+    assert report.verdict == "fail" and _nonfinite(report)
+    for call in (
+        lambda: metrics.rms_spot_polychromatic(lens, 0.0, 0.0),
+        lambda: metrics.rms_wfe_by_wavelength(lens, 0.0),
+    ):
+        assert "fail" in _words(call)
+    lens = curved(7.0, 6.9)
+    report = verify_system(lens)
+    assert report.verdict == "pass" and not _nonfinite(report)
+    assert any(w.startswith("vignetting") for w in report.warnings)
+    assert metrics.rms_spot_polychromatic(lens, 0.0, 0.0) > 0
+    assert metrics.rms_wfe_by_wavelength(lens, 0.0)[WAVE] > 0
 
 
 def _made(sizes=(2, 2, 2), **changes):

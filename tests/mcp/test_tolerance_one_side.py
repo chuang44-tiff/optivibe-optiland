@@ -36,9 +36,9 @@ END = (
 MC_TEXT = (
     "one_side: the yield can be far too good: the limit is not asked for on every "
     "side of the picture. A tilt or a decenter makes one side worse, and that can be "
-    "a side left out here; in one test 80 % at the lens's own fields were under 20 % "
-    "on all four sides. Give every field off the axis on all four sides with the "
-    "same limit: for [0, 1] also [-1, 0], [0, -1], [1, 0]. " + END
+    "a side left out here; for one triplet, 80 % at the lens's own fields were about "
+    "a third on all four sides. Give every field off the axis on all four sides with "
+    "the same limit: for [0, 1] also [-1, 0], [0, -1], [1, 0]. " + END
 )
 INVERSE_TEXT = (
     "one_side: the limits of a tilt or a decenter hold only for the sides of the "

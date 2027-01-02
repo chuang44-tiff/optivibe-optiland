@@ -14123,7 +14123,8 @@ class DesignSession(LensSession):
         tolerances from a normal distribution truncated at ``sigma`` standard
         deviations (so a limit is a 2 or 3 sigma bound) and evaluates the
         operands. The same ``seed`` gives the same trials. Nothing about the
-        lens changes. A folded lens is refused.
+        lens changes. A folded lens is refused. Every trial has all errors drawn
+        for it, in whatever order they are given.
 
         On a zoom the lens is toleranced as one built lens: every tolerance acts
         with the same deviation at all positions, a gap that moves included. An
@@ -14159,10 +14160,10 @@ class DesignSession(LensSession):
         on every run of surfaces with glass between them (a cemented group is
         one element), and index and abbe on every glass; decenters and tilts
         once for x and once for y. Fringes and radius describe the same error:
-        give one. The image surface and the last gap are not in the table; add
-        a row for them (a detector tilt is surface_tilt on the image surface).
-        The object distance is not either: a thickness row on surface 0, for a
-        near object.
+        a surface with both is refused. The image surface and the last gap are
+        not in the table; add a row for them (a detector tilt is surface_tilt
+        on the image surface). The object distance is not either: a thickness
+        row on surface 0, for a near object.
         ``table_surfaces`` restricts the table to these surfaces; an element
         counts by its first surface. A row for a part the table also covers
         (same label) replaces the table's one. The list, rows first and then
@@ -14285,6 +14286,7 @@ class DesignSession(LensSession):
             seconds = _tolerance_seconds(max_seconds, _MONTE_CARLO_MAX_SECONDS)
             form = _tolerance_placement(original, rows, entries, surfaces)
             _refuse_folded(original)
+            _refuse_overwritten(original, rows, entries, surfaces)
             one_side = _one_side_warning(
                 "tolerance_monte_carlo",
                 ops,
@@ -14616,8 +14618,8 @@ _ONE_SIDE = {
     "tolerance_monte_carlo": (
         "the yield can be far too good: the limit is not asked for on every side "
         "of the picture. A tilt or a decenter makes one side worse, and that can "
-        "be a side left out here; in one test 80 % at the lens's own fields were "
-        "under 20 % on all four sides.",
+        "be a side left out here; for one triplet, 80 % at the lens's own fields "
+        "were about a third on all four sides.",
         "limit",
     ),
     "tolerance_inverse": (
@@ -15097,6 +15099,58 @@ def _tolerance_placement(
             f"a call takes at most {_TOLERANCE_MAX} tolerances, got {total}.",
         )
     return form
+
+
+def _refuse_overwritten(
+    original: Optic,
+    rows: list[dict[str, Any]],
+    table: dict[str, dict[str, float]] | None,
+    table_surfaces: list[int] | None,
+) -> None:
+    """Refuse a list in which one error would take another one away.
+
+    It is for a run that builds all errors together, and comes after the other
+    refusals of the call and before a run is opened.
+
+    Args:
+        original: The lens under the handle. It is not changed.
+        rows: The validated tolerance rows.
+        table: The validated table, or None.
+        table_surfaces: The surfaces the table is restricted to, None for all.
+
+    Raises:
+        ValueError: ``[bad_input]`` naming the first two such errors and how many
+            further errors clash; ``[optic_refused]`` when Optiland cannot
+            place the table.
+    """
+    with _fail_as("tolerancing could not run on this lens"):
+        lens = original
+        if table is not None and {"radius", "fringes"} & set(table):
+            lens = copy.deepcopy(original)
+            for surface in lens.surfaces:
+                surface.semi_aperture = 1.0
+        clashes = tolerance.overwritten_errors(lens, rows, table, table_surfaces)
+    if not clashes:
+        return
+    surface, errors = clashes[0]
+    (first, one), (second, other) = errors[:2]
+    # every error beyond the first of its clash is one too many; one is named
+    rest = sum(len(found) - 1 for _, found in clashes) - 1
+    more = f" ({rest} more such clash{'es' if rest > 1 else ''})" if rest else ""
+    # rows come first in the list, so only the second can be the table's alone
+    if second.startswith("table.") and not first.startswith("table."):
+        fix = (
+            f"take the one or the other out, or keep surface {surface} out of "
+            "the table with table_surfaces"
+        )
+    else:
+        fix = "take one out"
+    raise refuse(
+        Refusal.BAD_INPUT,
+        f"{first} ({one}) and {second} ({other}) are two errors of surface "
+        f"{surface}, and only one of them would be in a build{more}.",
+        fix=fix,
+    )
 
 
 def _form_sizes(
