@@ -40,9 +40,9 @@ from optiland.geometries import (
     Plane,
     StandardGeometry,
 )
-from optiland.optic import Optic
 
 from optivibe_optiland._compat import json_safe
+from optivibe_optiland.design.links import lens_from_data
 from optivibe_optiland.design.result import on_numpy
 
 if TYPE_CHECKING:
@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from matplotlib.artist import Artist
     from matplotlib.axes import Axes
     from matplotlib.text import Text
+    from optiland.optic import Optic
 
 __all__ = [
     "FILL_TRIGGER",
@@ -270,7 +271,7 @@ def render_layout_png(optic: Optic, options: LayoutOptions) -> LayoutPicture:
 
     Pure: no session, no files, no MCP. The caller's lens is never drawn or
     traced: only the NumPy rebuild (:func:`on_numpy`) of
-    ``Optic.from_dict(optic.to_dict())`` is drawn, so a torch-built lens
+    ``lens_from_data(optic.to_dict())`` is drawn, so a torch-built lens
     works and the caller's backend is restored. The figure is never
     registered with the interactive figure manager; it is cleared in a
     ``finally``, so a draw error propagates unchanged.
@@ -290,7 +291,7 @@ def render_layout_png(optic: Optic, options: LayoutOptions) -> LayoutPicture:
         Exception: Whatever the draw (or the trace it performs) raises
             propagates unchanged, after the figure has been cleared.
     """
-    rebuilt = Optic.from_dict(optic.to_dict())
+    rebuilt = lens_from_data(optic.to_dict())
     image_surface = rebuilt.surfaces.num_surfaces - 1
     stop_surface = int(rebuilt.surfaces.stop_index)
 

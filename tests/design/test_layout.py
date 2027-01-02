@@ -932,3 +932,28 @@ def test_rays_blocked_is_disclosed_before_lens_small(monkeypatch):
     assert pic.rays_blocked > 0
     codes = _codes(pic)
     assert codes.index("rays_blocked") < codes.index("lens_small")
+
+
+def test_the_rays_of_a_lens_with_an_ideal_lens_in_front_of_the_stop():
+    """An ideal lens of 60 mm, 10 mm to the stop: the rays aim at its image of the
+    stop, so the marginal ray crosses the stop at 4 * (1 - 10 / 60) and the top of
+    surface 1 is 4 + 12 tan 3 (the chief ray, through the stop's middle). Mutation:
+    ``Optic.from_dict`` in render_layout_png.
+    """
+    lens = Optic()
+    add = lens.surfaces.add
+    add(index=0, thickness=be.inf)
+    add(index=1, surface_type="paraxial", f=60, thickness=10)
+    add(index=2, thickness=15, is_stop=True)
+    add(index=3, radius=40, thickness=4, material=("SK16", "hikari"))
+    add(index=4, thickness=80)
+    add(index=5)
+    lens.set_aperture(aperture_type="EPD", value=8.0)
+    lens.fields.set_type("angle")
+    lens.fields.add(y=0.0)
+    lens.fields.add(y=3.0)
+    lens.wavelengths.add(0.55, is_primary=True)
+    lens.surfaces[1].surface_type = None  # as a loaded file of 0.7.1 leaves it
+    tops = {label["surface"]: label["y_top_mm"] for label in _render(lens).labels}
+    wanted = [4 + 12 * math.tan(math.radians(3.0)), 4 * (1 - 10 / 60)]
+    assert [tops[1], tops[2]] == pytest.approx(wanted, rel=1e-3)

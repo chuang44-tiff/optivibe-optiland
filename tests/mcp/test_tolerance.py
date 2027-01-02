@@ -580,7 +580,9 @@ def test_monte_carlo_refusals(session, cooke, code, change):
 def test_the_limits_that_are_allowed_are_allowed(session, cooke):
     many = [{"type": "radius", "surface": s, "limit": 0.01} for s in range(1, 7)]
     assert len(_sens(session, cooke, tolerances=many, operands=[WF] * 6)["rows"]) == 12
-    result = _mc(session, cooke, tolerances=many * 2, trials=1, operands=[WF] * 2)
+    # two radius errors of one surface are refused by a Monte Carlo
+    gaps = [{"type": "thickness", "surface": s, "limit": 0.01} for s in range(1, 7)]
+    result = _mc(session, cooke, tolerances=many + gaps, trials=1, operands=[WF] * 2)
     assert result["trials_run"] == 1
 
 

@@ -6,6 +6,74 @@ Each version is a tag in this repository. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] — 2027-01-02
+
+Repairs. Most of them concern numbers that were wrong without a warning: in the tolerance tools, in `verify_lens`, and
+in lenses opened from a file. The tools and their arguments are those of 0.1.2. A lens that passed `verify_lens` only
+because an aperture hid rays that fail does not pass any more, and `tolerance_monte_carlo` refuses a list that gives
+one error twice.
+
+**This is an unofficial project**, not made, endorsed or supported by Optiland.
+
+### Changed
+
+- **`tolerance_monte_carlo` and `tolerance_inverse` say when a limit is asked for on one side of the picture only.** A
+  tilt or a decenter makes one side of the picture worse and the other better. Estimated for 10000 builds of a
+  triplet, a limit that 80 % met at the lens's own fields was met by about a third on all four sides. On the same lens
+  `tolerance_inverse` gave a decenter a limit 3.5 times too loose when asked at one side only. A `one_side` warning now
+  says so and which fields to add: give every field off the axis on all four sides with the same limit. No number of an
+  answer changed.
+- The film in the README shows the new OptiVibe mascot.
+
+### Fixed
+
+- **`tolerance_monte_carlo` has all the errors in every build.** Your spread and yield were wrong if the list, rows and
+  table together, had one of these:
+  - index and Abbe errors on one glass: the index error was missing, or the Abbe error when it came first;
+  - a move (decenter, tilt or roll) of an element or group given before a decenter or tilt of one of its surfaces, also
+    as a row beside a table: the move could be missing on that surface, in whole or in part.
+
+  Such a yield could be too good or too bad. Run such a list again. A list with surfaces before elements, as the
+  tool's text has them, and without index and Abbe on one glass gives the same numbers as before. A list with an
+  element move before a decenter or tilt of one of its surfaces gets other draws. `tolerance_sensitivity` and
+  `tolerance_inverse` put in one error at a time, so this does not concern them.
+- **`tolerance_monte_carlo` refuses one error given twice,** where only one of the two would be in a build: radius and
+  fringes on one surface, or two rows of radius, fringes, conic, thickness, index, Abbe, surface decenter or surface
+  tilt on one surface (and axis). The message names the two and says what to take out. Irregularity and element
+  tolerances add up and may be given twice.
+- **The window shows the lens that runs.** With two lenses loaded, it showed the one that was changed last while the
+  assistant ran the other: until the first step of `optimize` and `ramp_aperture`, and during the whole of a tolerance
+  run. Every run shows its own lens first now. If you have changed the lens on screen, yours stays, and the dock says
+  that the run goes on without your changes; as before, the first step of `optimize` or `ramp_aperture` then takes its
+  place, and your lens is kept.
+- **A window opened while the assistant works no longer stays empty by chance.** On Windows the system can refuse to
+  open the file by which the server finds the window, for the moment in which the window puts it there. The server took
+  that for its one try, and the window stayed empty until the next run. It looks again now, a second later or at the
+  next tool call.
+- **`verify_lens` and the image numbers now notice rays that fail in front of an aperture.** Rays that were totally
+  reflected or missed a surface counted as cut by the next aperture, however wide, and spot and wavefront came from
+  the rays that were left. A lens that passed only because of that fails now, and these numbers are refused, as they
+  are without the aperture.
+- **`verify_lens` and the image numbers also notice a ray that misses a surface which has an aperture itself.** It
+  counted as cut by that aperture, however wide. A ray that runs past a surface whose glass fills its aperture still
+  counts as cut by the mount.
+- **A wavefront at one color in the tolerance tools has no value when rays fail.** Before, it was taken from the rays
+  that were left, so a build that lost its outer rays looked better than it was, and `tolerance_inverse` could give a
+  limit at which rays are already lost. Such a build now counts in `nan_trials`, and as failed in the yield where that
+  operand has a threshold, as it does with the wavelength "all". Results without lost rays stay as they were.
+- **The refocus of the tolerance tools finds the best focus when the image lies in glass**, for example on the back of
+  a cover glass. Before, part of the defocus stayed in every build of such a lens, so its numbers from
+  `tolerance_sensitivity`, `tolerance_monte_carlo` and `tolerance_inverse` were wrong, too good or too bad. A lens with
+  the same medium on both sides of its image, such as air, keeps its numbers.
+- **An ideal lens keeps its focal length when its file is opened.** Optiland 0.7.1 does not save what kind a surface
+  is, so a lens with an ideal (paraxial) lens came out of a file, or out of the window, with a wrong or an infinite
+  focal length and no warning, and `verify_lens` could judge its beam wrongly.
+- **A lens with a near object keeps its object distance.** When its first surface did not stand at z = 0, the first
+  changed gap moved the lens and left the object behind.
+- Made ready for Optiland's next version: it refused every zoom file saved until now, and a loaded lens could take the
+  handle of another one. Neither happens with the version this package uses.
+- The check for personal data in new commits also reads text that git takes as binary (`ci/personal.py`).
+
 ## [0.1.2] — 2027-01-01
 
 `optimize` gets further in one call, the edges of a lens can be judged at its mounting rim, a window opened during a

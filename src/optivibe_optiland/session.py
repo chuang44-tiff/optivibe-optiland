@@ -2850,6 +2850,7 @@ def _table_zoom(
     if type(active) is not int or not 0 <= active < len(table.names):
         raise _NotTaken("it cannot be read")
     lens = load_optiland_file(str(file))
+    links.name_ideal_lenses(lens)
     links.gaps_from_positions(lens)
     if table.surfaces[-1] > len(lens.surfaces) - 2:
         raise _NotTaken("every surface must lie between object and image")
@@ -3795,7 +3796,7 @@ def _window_edges(
     """
     with _fail_as("the lens to send could not be rebuilt"):
         # as the window reads it: the wire has infinity and NaN as texts
-        rebuilt = Optic.from_dict(json_restore(wire))
+        rebuilt = links.lens_from_data(json_restore(wire))
     floors = {id(operand) for operand in added}
     total = len(lens.surfaces)
     dropped = set()
@@ -7510,6 +7511,19 @@ class DesignSession(LensSession):
             event["zoom"] = _zoom_event(zoom.names, zoom.surfaces, gaps)
         (out or self._watch.publish)(event)
 
+    def _watch_run_lens(self, handle: str, tool: str) -> None:
+        """Say which lens a run is on, before the run is announced.
+
+        Args:
+            handle: The lens the run is for.
+            tool: The tool that runs.
+        """
+
+        def marked(event: dict[str, Any]) -> None:
+            self._watch.publish({**event, "for_run": True})
+
+        self._publish_quietly(lambda: self._watch_lens(handle, tool, marked))
+
     def _watch_greet(self) -> None:
         """Note that a viewer has just opened; the link greets it itself."""
         self._viewer_process = None  # a window is here: none is waited for
@@ -7706,7 +7720,7 @@ class DesignSession(LensSession):
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always")
                     try:
-                        result = super().load_lens(path=path, sample=sample)
+                        result = self._load_with_optiland(path, sample)
                     except ValueError as exc:
                         found = _READER_NO_GLASS.match(str(exc))
                         if found is None:
@@ -7732,10 +7746,11 @@ class DesignSession(LensSession):
                     )
                 )
             else:
-                result = super().load_lens(path=path, sample=sample)
+                result = self._load_with_optiland(path, sample)
             if rebuilt is None:
                 texts = self._take_off_links(result["handle"])
             lens = self._lenses[result["handle"]]
+            links.name_ideal_lenses(lens)
             links.gaps_from_positions(lens)
             fixed: list[str] = []
             if texts:
@@ -7763,6 +7778,30 @@ class DesignSession(LensSession):
             ]
             self._set_rim(result["handle"], rim)
             return result
+
+    def _load_with_optiland(
+        self, path: str | None, sample: str | None
+    ) -> dict[str, Any]:
+        """Load a lens with Optiland's load_lens and give it a handle of ours.
+
+        Optiland may number and limit its lenses in its own way, so it loads
+        into an empty table. The caller holds the session's lock.
+
+        Args:
+            path: As given to load_lens.
+            sample: As given to load_lens.
+
+        Returns:
+            Optiland's answer, with our handle.
+        """
+        lenses, self._lenses = self._lenses, {}
+        try:
+            result = super().load_lens(path=path, sample=sample)
+            lens = self._lenses[result["handle"]]
+        finally:
+            self._lenses = lenses
+        result["handle"] = self._store(lens)["handle"]
+        return result
 
     def _take_off_links(self, handle: str) -> list[str]:
         """Replace a lens just loaded by one without its links, if it has any.
@@ -10998,6 +11037,7 @@ class DesignSession(LensSession):
                 )
             ]
         if ramp is None and token is not None:
+            self._watch_run_lens(handle, "optimize")
             # armed last: nothing can fail between here and the try
             self._watch.arm(token)
         outcome = None
@@ -11636,6 +11676,7 @@ class DesignSession(LensSession):
                     # a STOP that lands inside one attempt ends the ramp, and
                     # every step is reported under the caller's own handle, never
                     # under the ramp's private trial key.
+                    self._watch_run_lens(handle, "ramp_aperture")
                     self._watch.arm(token)
                     self._watch_ramp = (token, handle)
                 try:
@@ -12915,7 +12956,7 @@ class DesignSession(LensSession):
                 lens, texts = links.lens_without_links(data)
                 stated = [s["thickness"] for s in data["surface_group"]["surfaces"]]
             else:
-                lens = Optic.from_dict(data)
+                lens = links.lens_from_data(data)
             links.gaps_from_positions(lens)
             count = len(lens.surfaces)
         except Exception as exc:  # noqa: BLE001 - whatever it raises, refuse
@@ -13929,6 +13970,9 @@ class DesignSession(LensSession):
         tilt removed, and its ``"num_rays"`` (3 to 32, default 6) is the number of
         pupil rings; ``num_rays`` is for rms_wavefront only, a spot uses a fixed
         pattern of rays (in one color a fixed even pattern of 1024 rays).
+        On rms_wavefront a ray that fails (it misses a surface or is totally
+        reflected) gives no value, at one color and with "all"; a ray cut by an
+        aperture is left out.
         ``"wavelength": "all"`` is for both operand types. On rms_wavefront
         it takes all wavelengths together with the lens's
         weights, about the primary chief-ray image point, with a piston removed
@@ -14034,6 +14078,7 @@ class DesignSession(LensSession):
             return {
                 "handle": handle,
                 **self._tolerance_run(
+                    handle,
                     "tolerance_sensitivity",
                     original,
                     ops,
@@ -14078,7 +14123,8 @@ class DesignSession(LensSession):
         tolerances from a normal distribution truncated at ``sigma`` standard
         deviations (so a limit is a 2 or 3 sigma bound) and evaluates the
         operands. The same ``seed`` gives the same trials. Nothing about the
-        lens changes. A folded lens is refused.
+        lens changes. A folded lens is refused. Every trial has all errors drawn
+        for it, in whatever order they are given.
 
         On a zoom the lens is toleranced as one built lens: every tolerance acts
         with the same deviation at all positions, a gap that moves included. An
@@ -14114,10 +14160,10 @@ class DesignSession(LensSession):
         on every run of surfaces with glass between them (a cemented group is
         one element), and index and abbe on every glass; decenters and tilts
         once for x and once for y. Fringes and radius describe the same error:
-        give one. The image surface and the last gap are not in the table; add
-        a row for them (a detector tilt is surface_tilt on the image surface).
-        The object distance is not either: a thickness row on surface 0, for a
-        near object.
+        a surface with both is refused. The image surface and the last gap are
+        not in the table; add a row for them (a detector tilt is surface_tilt
+        on the image surface). The object distance is not either: a thickness
+        row on surface 0, for a near object.
         ``table_surfaces`` restricts the table to these surfaces; an element
         counts by its first surface. A row for a part the table also covers
         (same label) replaces the table's one. The list, rows first and then
@@ -14148,7 +14194,10 @@ class DesignSession(LensSession):
         ``thresholds`` gives one upper limit per operand (null skips an
         operand); the yield is the fraction of trials at or under every given
         limit, and a trial with a non-finite value fails. Without thresholds
-        the yield is null.
+        the yield is null. A limit on one side of the picture only can read far
+        too good for tilts and decenters: give every field off the axis on all
+        four sides ([0, 1] also as [-1, 0], [0, -1] and [1, 0]; a corner in all
+        four corners) with the same limit.
 
         STOP, a client cancel or ``max_seconds`` ends the run and keeps what is
         done; a person watching in the GUI can press STOP, and the run then ends
@@ -14184,14 +14233,19 @@ class DesignSession(LensSession):
             and a trial counts when every limit holds at every position),
             compensator (column, min, max, mean, or null; on a zoom a list of
             those blocks, one per position in their order), nan_trials (trials
-            with a non-finite operand value),
+            in which an operand has no value, as a rule because a ray failed;
+            the yield counts them as failed where that operand has a
+            threshold, stats and percentiles leave them out, so with many of
+            them p90 reads too good),
             stop_reason ("done", "cancelled" or "max_seconds"), run_time_s,
             when asked, trials, and
             ``warnings`` (empty; first a ``time_limit`` warning when max_seconds
-            ended the run with trials left; on a zoom with quick_focus a
-            ``zoom_refocus`` warning; with fringes or irregularity a ``form_sizes``
-            warning when not every ray could be traced (on a zoom it names the
-            positions); and one
+            ended the run with trials left; then a ``one_side`` warning when
+            tilts or decenters are toleranced, a limit is not asked for on every
+            side of the picture and the yield is over 0; on a zoom with
+            quick_focus a ``zoom_refocus`` warning; with fringes or
+            irregularity a ``form_sizes`` warning when not every ray could be
+            traced (on a zoom it names the positions); and one
             ``ray_aiming`` warning when a nominal value changes with rays aimed at
             the real stop or has none there; it is not looked at after STOP or
             max_seconds).
@@ -14232,9 +14286,18 @@ class DesignSession(LensSession):
             seconds = _tolerance_seconds(max_seconds, _MONTE_CARLO_MAX_SECONDS)
             form = _tolerance_placement(original, rows, entries, surfaces)
             _refuse_folded(original)
+            _refuse_overwritten(original, rows, entries, surfaces)
+            one_side = _one_side_warning(
+                "tolerance_monte_carlo",
+                ops,
+                limits,
+                {row["type"] for row in rows} | set(entries or ()),
+                original.primary_wavelength,
+            )
             return {
                 "handle": handle,
                 **self._tolerance_run(
+                    handle,
                     "tolerance_monte_carlo",
                     original,
                     ops,
@@ -14259,6 +14322,7 @@ class DesignSession(LensSession):
                     ),
                     zoom,
                     form,
+                    one_side,
                 ),
             }
 
@@ -14332,6 +14396,10 @@ class DesignSession(LensSession):
             max_change: One entry per operand row: a number above 0, the absolute
                 change allowed up or down from the nominal value, or null for an
                 operand that is reported but does not limit. At least one number.
+                The limits of tilts and decenters hold only for the sides of the
+                picture asked for: give every field off the axis on all four
+                sides ([0, 1] also as [-1, 0], [0, -1] and [1, 0]; a corner in
+                all four corners) with the same max_change.
             tolerances: Tolerance rows, or null.
             table: Tolerance type to size, or null.
             table_surfaces: Surface indices from 1 to the last before the
@@ -14356,7 +14424,9 @@ class DesignSession(LensSession):
             row has those six null and says why)), compensator, stop_reason
             ("done", "cancelled" or "max_seconds"), run_time_s and
             ``warnings`` (empty; first a ``time_limit`` warning when max_seconds
-            ended the run; on a zoom with quick_focus a ``zoom_refocus``
+            ended the run; then a ``one_side`` warning when a max_change is not
+            asked for on every side of the picture and a tilt or a decenter has
+            limits; on a zoom with quick_focus a ``zoom_refocus``
             warning; with fringes or irregularity a ``form_sizes`` warning when
             not every ray could be traced (on a zoom it names the positions);
             and one
@@ -14390,9 +14460,17 @@ class DesignSession(LensSession):
             seconds = _tolerance_seconds(max_seconds, _TOLERANCE_MAX_SECONDS)
             form = _tolerance_placement(original, rows, entries, surfaces)
             _refuse_folded(original)
+            one_side = _one_side_warning(
+                "tolerance_inverse",
+                ops,
+                changes,
+                {row["type"] for row in rows} | set(entries or ()),
+                original.primary_wavelength,
+            )
             return {
                 "handle": handle,
                 **self._tolerance_run(
+                    handle,
                     "tolerance_inverse",
                     original,
                     ops,
@@ -14414,11 +14492,13 @@ class DesignSession(LensSession):
                     ),
                     zoom,
                     form,
+                    one_side,
                 ),
             }
 
     def _tolerance_run(
         self,
+        handle: str,
         tool: str,
         original: Optic,
         ops: list[dict[str, Any]],
@@ -14427,6 +14507,7 @@ class DesignSession(LensSession):
         run: Callable[..., dict[str, Any]],
         zoom: Zoom | None = None,
         form: list[int] | None = None,
+        one_side: str | None = None,
     ) -> dict[str, Any]:
         """Run one tolerancing call on a copy of the lens, watched like optimize.
 
@@ -14439,6 +14520,7 @@ class DesignSession(LensSession):
         STOP or max_seconds nothing more is traced.
 
         Args:
+            handle: The handle of the lens.
             tool: The tool's name, as the run events spell it.
             original: The lens under the handle.
             ops: The operands, as ``_tolerance_operands`` returned them.
@@ -14453,9 +14535,12 @@ class DesignSession(LensSession):
             form: The surfaces with a fringes or irregularity tolerance. With
                 any, the sizes are traced before the run is announced; the time
                 of it is not counted in ``seconds``.
+            one_side: The ``one_side`` warning, said when the result has
+                something it concerns; None for none.
 
         Returns:
-            What ``run`` returned, with ``warnings`` as its last key.
+            What ``run`` returned, with ``warnings`` as its last key and without
+            the ``sided_limits`` of an inverse search.
         """
         with _fail_as("tolerancing could not run on this lens"):
             optic = copy.deepcopy(original)
@@ -14475,6 +14560,7 @@ class DesignSession(LensSession):
         watching = self._watch_owner
         reason: str | None = None
         if watching:
+            self._watch_run_lens(handle, tool)
             self._watch.arm(token)
         try:
             if watching:
@@ -14491,6 +14577,12 @@ class DesignSession(LensSession):
         note = _tolerance_limit_warning(tool, result, seconds)
         if note is not None:
             warns.append(note)
+        # it concerns a yield over 0, or a tilt or decenter that has limits
+        concerned = result.pop("sided_limits", False) or (
+            result.get("yield") or {}
+        ).get("fraction")
+        if one_side is not None and concerned:
+            warns.append(one_side)
         if zoom is not None and compensator == "quick_focus":
             warns.append(_ZOOM_REFOCUS)
         if short is not None:
@@ -14519,6 +14611,23 @@ _ZOOM_REFOCUS = (
     'call again with compensator "none". Tell the user.'
 )
 _TOLERANCE_COMPENSATORS = ("none", "quick_focus")
+# Where two coordinates of a field agree, and where one counts as 0.
+_SAME_FIELD = 1e-9
+# The one_side warning of a tool: what is wrong, and the name of its limit.
+_ONE_SIDE = {
+    "tolerance_monte_carlo": (
+        "the yield can be far too good: the limit is not asked for on every side "
+        "of the picture. A tilt or a decenter makes one side worse, and that can "
+        "be a side left out here; for one triplet, 80 % at the lens's own fields "
+        "were about a third on all four sides.",
+        "limit",
+    ),
+    "tolerance_inverse": (
+        "the limits of a tilt or a decenter hold only for the sides of the picture "
+        "asked for; another side can need limits several times smaller.",
+        "max_change",
+    ),
+}
 _TOLERANCE_AXIS_TYPES = frozenset(
     {"surface_decenter", "surface_tilt", "element_decenter", "element_tilt"}
 )
@@ -14574,6 +14683,80 @@ def _per_operand(values: list[Any] | None, ops: list[dict[str, Any]]) -> Any:
     if values is None or "source" not in ops[0]:
         return values
     return [values[op["source"]] for op in ops]
+
+
+def _one_side_warning(
+    tool: str,
+    ops: list[dict[str, Any]],
+    limits: list[float | None] | None,
+    types: set[str],
+    primary: float,
+) -> str | None:
+    """Say when a limit does not count every side of the picture.
+
+    A tilt or a decenter makes one side worse and the other better. The other
+    sides of a field on an axis are the field turned by 90, 180 and 270 degrees;
+    those of a field off both axes are the other three corners, or the three
+    turned fields. A field off the axis of the lens that has a limit needs them
+    among the rows with a limit of the same type, wavelength, num_rays and, on a
+    zoom, position. Nothing is traced.
+
+    Args:
+        tool: ``"tolerance_monte_carlo"`` or ``"tolerance_inverse"``.
+        ops: The operands, as ``_tolerance_operands`` returned them.
+        limits: The limit or None per operand, or None for none at all.
+        types: The tolerance types of the rows and of the table.
+        primary: The primary wavelength in um.
+
+    Returns:
+        The ``one_side`` warning, whose example is the lacking field farthest
+        from the axis, or None when no side is missing or no tolerance tilts or
+        decenters.
+    """
+    if limits is None or not types & set(tolerance.SIDE_TYPES):
+        return None
+
+    def same(one: tuple[float, float], other: tuple[float, float]) -> bool:
+        return all(abs(a - b) <= _SAME_FIELD for a, b in zip(one, other, strict=True))
+
+    asked = []
+    groups: dict[tuple[Any, ...], list[tuple[float, float]]] = {}
+    for op, limit in zip(ops, limits, strict=True):
+        if limit is None:
+            continue
+        wavelength = primary if op["wavelength"] is None else op["wavelength"]
+        key = (op["type"], wavelength, op.get("num_rays"), op.get("position"))
+        point = (op["Hx"], op["Hy"])
+        groups.setdefault(key, []).append(point)
+        asked.append((key, point))
+    lacking = []
+    for key, (x, y) in asked:
+        on_x, on_y = abs(x) <= _SAME_FIELD, abs(y) <= _SAME_FIELD
+        if on_x and on_y:
+            continue
+        sets = [[(-y, x), (-x, -y), (y, -x)]]
+        if not (on_x or on_y):
+            sets.insert(0, [(-x, y), (-x, -y), (x, -y)])
+        missing = [
+            [side for side in sides if not any(same(side, p) for p in groups[key])]
+            for sides in sets
+        ]
+        if all(missing):
+            lacking.append(((x, y), missing[0]))
+    if not lacking:
+        return None
+    point, missing = max(
+        lacking, key=lambda item: math.sqrt(item[0][0] ** 2 + item[0][1] ** 2)
+    )
+    # + 0.0 takes the sign off a zero
+    shown = [f"[{x + 0.0:.10g}, {y + 0.0:.10g}]" for x, y in (point, *missing)]
+    head, word = _ONE_SIDE[tool]
+    return (
+        f"one_side: {head} Give every field off the axis on all four sides with the "
+        f"same {word}: for {shown[0]} also {', '.join(shown[1:])}. A call takes "
+        f"{_MONTE_CARLO_MAX_OPERANDS} rows, on a zoom rows times positions; with "
+        "too many, leave out fields near the axis, not sides. Tell the user."
+    )
 
 
 def _tolerance_limit_warning(
@@ -14916,6 +15099,58 @@ def _tolerance_placement(
             f"a call takes at most {_TOLERANCE_MAX} tolerances, got {total}.",
         )
     return form
+
+
+def _refuse_overwritten(
+    original: Optic,
+    rows: list[dict[str, Any]],
+    table: dict[str, dict[str, float]] | None,
+    table_surfaces: list[int] | None,
+) -> None:
+    """Refuse a list in which one error would take another one away.
+
+    It is for a run that builds all errors together, and comes after the other
+    refusals of the call and before a run is opened.
+
+    Args:
+        original: The lens under the handle. It is not changed.
+        rows: The validated tolerance rows.
+        table: The validated table, or None.
+        table_surfaces: The surfaces the table is restricted to, None for all.
+
+    Raises:
+        ValueError: ``[bad_input]`` naming the first two such errors and how many
+            further errors clash; ``[optic_refused]`` when Optiland cannot
+            place the table.
+    """
+    with _fail_as("tolerancing could not run on this lens"):
+        lens = original
+        if table is not None and {"radius", "fringes"} & set(table):
+            lens = copy.deepcopy(original)
+            for surface in lens.surfaces:
+                surface.semi_aperture = 1.0
+        clashes = tolerance.overwritten_errors(lens, rows, table, table_surfaces)
+    if not clashes:
+        return
+    surface, errors = clashes[0]
+    (first, one), (second, other) = errors[:2]
+    # every error beyond the first of its clash is one too many; one is named
+    rest = sum(len(found) - 1 for _, found in clashes) - 1
+    more = f" ({rest} more such clash{'es' if rest > 1 else ''})" if rest else ""
+    # rows come first in the list, so only the second can be the table's alone
+    if second.startswith("table.") and not first.startswith("table."):
+        fix = (
+            f"take the one or the other out, or keep surface {surface} out of "
+            "the table with table_surfaces"
+        )
+    else:
+        fix = "take one out"
+    raise refuse(
+        Refusal.BAD_INPUT,
+        f"{first} ({one}) and {second} ({other}) are two errors of surface "
+        f"{surface}, and only one of them would be in a build{more}.",
+        fix=fix,
+    )
 
 
 def _form_sizes(

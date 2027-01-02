@@ -465,7 +465,7 @@ def test_the_time_limit_stands_before_the_other_warnings(session, monkeypatch):
     handle = _zoom(session)
     _spy(monkeypatch, whole=False)
     _on_trials(monkeypatch, 1, _ender(monkeypatch, 201.0))
-    rows = [*TOLS, {"type": "fringes", "surface": 1, "limit": 5}]
+    rows = [*TOLS, {"type": "fringes", "surface": 2, "limit": 5}]
     first, second, third = _mc(session, handle, tolerances=rows)["warnings"]
     assert first == _said("trials", 1, 4, STATS, _too_long(810, 600, "trials"))
     assert second == REFOCUS and third.startswith("form_sizes:")

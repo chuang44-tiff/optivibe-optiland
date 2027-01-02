@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from optiland.optic import Optic
+    from optiland.surfaces import Surface
 
     from optivibe_optiland.design.criteria import SystemSpec
 
@@ -51,6 +52,7 @@ __all__ = [
     "element_edge",
     "in_air",
     "largest_semi_diameters",
+    "lost_rays",
     "object_distance",
     "rim_shape",
     "scope_refusal",
@@ -371,6 +373,81 @@ def _bundle_state(rays: object) -> tuple[np.ndarray, np.ndarray, bool]:
     return alive, clipped, bool(bad.any())
 
 
+def _fills_its_aperture(surface: Surface) -> bool:
+    """Whether a surface has a height everywhere inside its own aperture.
+
+    Args:
+        surface: The surface, which is not modified.
+
+    Returns:
+        True when the height is finite at every point of a grid over the
+        aperture that the aperture contains. False when it is not, and when this
+        cannot be shown: no finite extent, no point inside, or an error.
+    """
+    try:
+        aperture, extent = surface.aperture, [float(v) for v in surface.aperture.extent]
+        if not np.isfinite(extent).all():
+            return False
+        grid = np.meshgrid(np.linspace(*extent[:2], 65), np.linspace(*extent[2:], 65))
+        x, y = (values.ravel() for values in grid)
+        inside = np.asarray(be.to_numpy(aperture.contains(be.array(x), be.array(y))))
+        inside = inside.astype(bool)
+        if not inside.any():
+            return False
+        with np.errstate(all="ignore"):
+            z = _arr(surface.geometry.sag(be.array(x[inside]), be.array(y[inside])))
+        return bool(np.isfinite(z).all())
+    except Exception:  # lost is the safe answer
+        return False
+
+
+def lost_rays(lens: Optic) -> np.ndarray:
+    """Say which rays of the trace just run on a lens are lost.
+
+    The record of each surface is read, from the object to the image. A ray whose
+    intensity is 0 on a surface is cut by an aperture, from there on and for good,
+    whatever becomes of it behind. A ray that is not cut and has a position, a
+    direction, a path length or an intensity that is not finite is lost.
+
+    A ray that becomes 0 on a surface where it has no position has missed that
+    surface. It is cut only when the surface has a height everywhere inside its
+    own aperture, so that the glass fills the opening, and lost when it has not
+    or this cannot be read. So a ray for which Optiland's step-by-step search for
+    the crossing fails, on a surface with such a height, counts as cut.
+
+    The record is that of the last trace on the lens, so this is asked directly
+    behind the trace it is about.
+
+    Args:
+        lens: The lens that was just traced with real rays. It is not modified.
+
+    Returns:
+        One boolean per ray, True for a lost one. Empty when no surface has a
+        record. When the records are not all of one length, or some surfaces have
+        one and others none, they are not of one trace, and every ray counts as
+        lost.
+    """
+    names = ("x", "y", "z", "L", "M", "N", "opd", "intensity")
+    surfaces = list(lens.surfaces)
+    recorded = [surface for surface in surfaces if _arr(surface.x).size]
+    sizes = {_arr(surface.x).size for surface in recorded}
+    if not recorded:
+        return np.zeros(0, bool)
+    if len(recorded) < len(surfaces) or len(sizes) > 1:
+        return np.ones(max(sizes), bool)
+    lost = np.zeros(max(sizes), bool)
+    cut = lost.copy()
+    for surface in recorded:
+        values = np.array([_arr(getattr(surface, name)) for name in names])
+        stopped = values[-1] == 0
+        missed = stopped & ~cut & ~lost & ~np.isfinite(values[:3]).all(axis=0)
+        if missed.any() and not _fills_its_aperture(surface):
+            lost |= missed
+        cut |= stopped & ~lost
+        lost |= ~cut & ~np.isfinite(values).all(axis=0)
+    return lost
+
+
 def _bundles(lens: Optic, frac: float, wl: float) -> tuple[Callable[[], object], ...]:
     """Thunks that trace the chief ray, the marginal ring and the hexapolar bundle."""
     t = np.linspace(0.0, 2.0 * np.pi, _RING_RAYS, endpoint=False)
@@ -470,7 +547,7 @@ def _trace_grouped(
             wavelength=wl,
         )
         alive, clipped, bad = _bundle_state(rays)
-        if bad or (len(group) > 1 and not alive.any()):
+        if bad or lost_rays(lens).any() or (len(group) > 1 and not alive.any()):
             return None
         sizes.add_radii(lens, alive)
         ends = np.cumsum([points[part][0].size for part in group])[:-1]
@@ -500,7 +577,8 @@ def _trace_all(lens: Optic, wavelengths: Sequence[float], primary: float) -> _Tr
                         state = _bundle_state(run())
                         # the surface record belongs to the trace just run
                         out.add_radii(lens, state[0])
-                        states.append(state)
+                        alive, clipped, bad = state
+                        states.append((alive, clipped, bad or lost_rays(lens).any()))
                 except Exception as exc:  # noqa: BLE001 - any error is a failed trace
                     text = (
                         f"tracing raised {type(exc).__name__} at {where}: "
@@ -1668,7 +1746,9 @@ def verify_system(
     A system whose field type is not the lens's is refused before any trace.
 
     The lens is read, never modified. Aperture-clipped rays (intensity 0) are vignetted,
-    not failed; a ray that is non-finite while still carrying intensity is a failure.
+    not failed; a ray that is non-finite while still carrying intensity is a failure,
+    also when an aperture behind that place sets its intensity to 0 (see
+    :func:`lost_rays`).
 
     Glass edges and air spaces are judged with the beam that fills the real stop: a
     lens with paraxial ray aiming is traced a second time on a copy with robust

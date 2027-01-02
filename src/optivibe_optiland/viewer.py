@@ -51,11 +51,14 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import optiland.backend as be
-from optiland.optic import Optic
 
 from optivibe_optiland import main_thread_gc, watch
 from optivibe_optiland._compat import json_safe
-from optivibe_optiland.design.links import gaps_from_positions
+from optivibe_optiland.design.links import (
+    gaps_from_positions,
+    lens_from_data,
+    name_ideal_lenses,
+)
 from optivibe_optiland.design.result import numpy_backend
 from optivibe_optiland.multiconfig import (
     ConfigurationTable,
@@ -67,6 +70,7 @@ from optivibe_optiland.viewer_dock import TabbedDock, join_design_workspace
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+    from optiland.optic import Optic
     from optiland_gui.main_window import MainWindow
     from optiland_gui.optiland_connector import OptilandConnector
     from PySide6.QtCore import QTimer
@@ -89,6 +93,10 @@ KEPT_NOTE = (
 DROPPED_NOTE = " The oldest was dropped: at most 8 are kept."
 MAX_KEPT = 8
 BAD_LENS_NOTE = "bad lens update"
+#: Said when the lens of a run is not shown, so that the person's changes stay.
+RUN_LENS_NOTE = (
+    "The agent's run uses its own lens, without the changes you made on screen."
+)
 _ANOTHER_NAME = " Use Save As with another name."
 # Optiland cuts a longer text of a toast unless it comes broken into lines
 _TOAST_LINE_CHARS = 30
@@ -577,6 +585,43 @@ def _lens_text(optic: Optic) -> str:
         allow_nan=False,
         separators=(",", ":"),
     )
+
+
+def _window_text(lens: Optic, table: dict[str, list] | None) -> str:
+    """The text of a lens and its table of positions, as ``_state`` gives it.
+
+    Args:
+        lens: The lens; with a table, at its first position.
+        table: The ``names``, ``surfaces`` and ``gaps``, or None.
+
+    Returns:
+        ``{"optic": ..., "zoom": ...}`` as strict JSON.
+    """
+    zoom = "null"
+    if table is not None:
+        zoom = json.dumps(table, sort_keys=True, allow_nan=False, separators=(",", ":"))
+    return f'{{"optic":{_lens_text(lens)},"zoom":{zoom}}}'
+
+
+def _arriving_text(optic: Any, table: ConfigurationTable | None) -> str:
+    """The :func:`_window_text` of a lens that came over the wire.
+
+    Args:
+        optic: The ``optic`` field of the event.
+        table: The positions it is the first of, when it is a zoom.
+
+    Returns:
+        The text.
+
+    Raises:
+        Exception: What rebuilding or reading the lens raises.
+    """
+    rows = None
+    if table is not None:
+        names, surfaces = list(table.names), list(table.surfaces)
+        gaps = _positive_zero([list(row) for row in table.gaps])
+        rows = {"names": names, "surfaces": surfaces, "gaps": gaps}
+    return _window_text(lens_from_data(optic), rows)
 
 
 def _startup_blocker(root: Path) -> str | None:
@@ -1577,7 +1622,9 @@ class WatchViewer:
                 never appears without one.
         """
         zoom = event.get("zoom")  # the zoom position the optic is, if any
-        item = ("optic", event.get("optic"), _zoom_line(zoom), _event_table(zoom))
+        marked = event.get("for_run") is True
+        table = _event_table(zoom)
+        item = ("optic", event.get("optic"), _zoom_line(zoom), table, marked)
         if self._queue and self._queue[-1][0] == "optic":
             self._queue[-1] = item
         else:
@@ -1679,6 +1726,7 @@ class WatchViewer:
         optic: Any,
         zoom_line: str = "",
         table: ConfigurationTable | None = None,
+        for_run: bool = False,
     ) -> None:
         """Show one agent lens without losing the person's setups over it.
 
@@ -1686,7 +1734,11 @@ class WatchViewer:
             optic: The ``optic`` field as it came off the wire.
             zoom_line: What the dock says once this lens is on screen.
             table: The positions it is the first of, when it is a zoom.
+            for_run: Whether it is the lens of a run, which never takes the
+                place of the person's changes.
         """
+        if for_run and self._leaves_screen(optic, table):
+            return
         held = self._hold_setup()
         panels = self._hold_panel_setups()
         self._arriving_zoom_line, self._arriving_table = zoom_line, table
@@ -1696,6 +1748,37 @@ class WatchViewer:
             self._arriving_zoom_line, self._arriving_table = "", None
             self._carry_setup(held)
             self._carry_panel_setups(*panels)
+
+    def _leaves_screen(self, optic: Any, table: ConfigurationTable | None) -> bool:
+        """Deal with the lens of a run that is not to be loaded.
+
+        The lens on screen stays when the person has changed it, which the dock
+        then says, and when it is the arriving one already.
+
+        Args:
+            optic: The ``optic`` field as it came off the wire.
+            table: The positions it is the first of, when it is a zoom.
+
+        Returns:
+            False when the lens is to be shown as any other: also when either
+            lens cannot be read, or no lens is agreed yet.
+        """
+        self._ensure_base()
+        try:
+            window = self._state()
+            edited = window != self._base
+            same = not edited and window == _arriving_text(optic, table)
+        except Exception:  # noqa: BLE001 - shown, or missed, as any lens
+            return False
+        if self._base is None or not (edited or same):
+            return False
+        if edited:
+            self.status_label.setText(RUN_LENS_NOTE)
+            self._show_dock()
+        elif self._apply_failed or self.status_label.text() == RUN_LENS_NOTE:
+            self._apply_failed = False
+            self.status_label.setText("")
+        return True
 
     def _show_lens(self, optic: Any) -> None:
         """Show one agent lens, keeping the person's edit it replaces.
@@ -1726,7 +1809,7 @@ class WatchViewer:
             previous = self._connector.get_optic()
             if previous is not None:
                 before = self._state()
-            rebuilt = Optic.from_dict(optic)
+            rebuilt = lens_from_data(optic)
             rebuilt, table, column = self._place_table(rebuilt, self._arriving_table)
             self._connector.load_optic_from_object(rebuilt)
         except Exception:  # noqa: BLE001 - a bad update is a note
@@ -1801,7 +1884,7 @@ class WatchViewer:
             and (before.names, before.surfaces) == (table.names, table.surfaces)
         ):
             with contextlib.suppress(Exception):
-                copy = Optic.from_dict(lens.to_dict())
+                copy = lens_from_data(lens.to_dict())
                 if _give_gaps(copy, table.surfaces, table.gaps[column]):
                     return copy, table, column
         return lens, table, 0
@@ -1830,10 +1913,13 @@ class WatchViewer:
         self.zoom_label.setVisible(bool(line))
 
     def _take_gaps(self) -> None:
-        """Set the gaps of the lens that just came in from its positions."""
+        """Name the ideal lenses of the lens that just came in, and set its gaps."""
+        lens = self._connector.get_optic()
+        name_ideal_lenses(lens)
         # Older files hold no thickness, and the first edit would close the other
-        # gaps. This can go when Optiland's ``Optic.from_dict`` does it.
-        gaps_from_positions(self._connector.get_optic())
+        # gaps. This can go when Optiland's ``Optic.from_dict`` does it. Also: a
+        # near object must keep its distance, which Optiland does not see to yet.
+        gaps_from_positions(lens)
 
     def _on_optic_loaded(self) -> None:
         """Another lens: the agent's words are not about it.
@@ -2303,15 +2389,12 @@ class WatchViewer:
         Raises:
             Exception: What reading the lens raises.
         """
-        lens, zoom = self._connector.get_optic(), "null"
+        lens, table = self._connector.get_optic(), None
         with contextlib.suppress(Exception):
             held = self._first_position(lens)
             if held is not None:
                 table, lens = held
-                zoom = json.dumps(
-                    table, sort_keys=True, allow_nan=False, separators=(",", ":")
-                )
-        return f'{{"optic":{_lens_text(lens)},"zoom":{zoom}}}'
+        return _window_text(lens, table)
 
     def _first_position(self, lens: Optic) -> tuple[dict[str, list], Optic] | None:
         """The table as it stands and a copy of ``lens`` at its first position.
@@ -2334,7 +2417,7 @@ class WatchViewer:
         rows = [list(row) for row in table.gaps]
         rows[state.active] = screen
         rows = _positive_zero(rows)
-        copy = Optic.from_dict(lens.to_dict())
+        copy = lens_from_data(lens.to_dict())
         if not _give_gaps(copy, table.surfaces, rows[0]):
             return None
         names, surfaces = list(table.names), list(table.surfaces)
@@ -2537,7 +2620,7 @@ class WatchViewer:
 
         with numpy_backend():
             try:
-                lens = Optic.from_dict(event.get("optic"))
+                lens = lens_from_data(event.get("optic"))
                 text = _lens_text(lens)
             except Exception as exc:
                 name = type(exc).__name__

@@ -103,6 +103,9 @@ are missing, what it puts on your computer, and how to remove it.
   [known reasons](ci/mac-known-failures.txt).
 - What changed in each version: [CHANGELOG.md](CHANGELOG.md).
 - Early development. Licence: [MIT](LICENSE).
+- The OptiVibe mascot, the robot in the film, is not under MIT but under
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/): use it for anything, also to sell, with the credit
+  "OptiVibe mascot by chuang44-tiff" and a link to https://github.com/chuang44-tiff/optivibe-optiland.
 
 ## Help wanted
 

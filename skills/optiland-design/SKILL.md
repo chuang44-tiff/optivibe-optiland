@@ -49,7 +49,7 @@ values re-read from the lens; a refused call leaves the lens unchanged.
 | Check | `lens_at_temperature` | A new handle for the lens at another temperature (Optiland's thermal model); measure it with the usual tools. |
 | Check | `render_layout` | The labelled 2D picture, for form; never for numbers. |
 | Check | `tolerance_sensitivity` | Sweep up to 200 tolerances (rows, a table by type, or both) to their two limits and read the change of up to 6 RMS operands, with an RSS estimate; the lens is not changed. An `rms_wavefront` or `rms_spot_size` operand takes `"wavelength": "all"` for a polychromatic limit. |
-| Check | `tolerance_monte_carlo` | Draw all tolerances (rows, a table by type, or both) at once from a seed (2 or 3 sigma) and read operand spread, percentiles and the yield against thresholds; the lens is not changed. Operands as in `tolerance_sensitivity`, `"wavelength": "all"` on either operand included. |
+| Check | `tolerance_monte_carlo` | Draw all tolerances (rows, a table by type, or both) at once from a seed (2 or 3 sigma) and read operand spread, percentiles and the yield against thresholds; the lens is not changed. Every trial has all errors drawn for it. Operands as in `tolerance_sensitivity`, `"wavelength": "all"` on either operand included. |
 | Check | `tolerance_inverse` | Find for each tolerance on its own the largest limits that keep every operand within its allowed change (`max_change`): which limits can be loosened, which must be tightened; the lens is not changed. |
 | Improve | `optimize` | Damped least squares under a time budget, a second pass included when the first converged; kept only when no worse and still verifying. |
 | Improve | `setup_viewer_optimizer` | Fill the watch window's Optimization panel, for a person who asked to optimize by hand; it runs nothing. |
@@ -210,6 +210,9 @@ Telecentric on the object side: aperture `objectNA`, fields by object height, th
    To see which limits can be loosened and which must be tightened, run
    `tolerance_inverse`. Its limits hold for one tolerance at a time, so check the budget
    you choose from them with `tolerance_monte_carlo`.
+   For a yield, and for the limits of tilts and decenters, give every field off the axis
+   on all four sides ([0, 1] also as [-1, 0], [0, -1] and [1, 0]; a corner in all four
+   corners): one side alone can read far too good.
 8. **Keep or revert by the rule from step 2**, written before you saw numbers. Work on
    `copy_lens` copies so the start survives; revert = go back to the start handle (or
    `load_lens` a saved candidate file). `save_candidate(handle, name,

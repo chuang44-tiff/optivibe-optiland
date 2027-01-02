@@ -225,6 +225,68 @@ class _CountedToken:
             return True
 
 
+class _RefusingOs:
+    """``os`` as the link sees it, refusing one of the calls on the port file.
+
+    The named call is refused ``times`` times with ``PermissionError``, as
+    Windows refuses a file that is being renamed into place. Every ``open`` and
+    ``lstat`` of the port file and every ``read`` is counted, and ``refused`` is
+    set by a refusal, also by one of the system's own ``open``.
+
+    Args:
+        call: ``"open"``, ``"fstat"`` or ``"read"``.
+        times: How many calls are refused before they go through.
+        on_refuse: Called with no arguments before each refusal is raised.
+    """
+
+    def __init__(self, call: str = "open", times: int = 0, on_refuse=None) -> None:
+        """Start with nothing counted and nothing refused."""
+        self.call, self.left, self.on_refuse = call, times, on_refuse
+        self.refusals = self.opens = self.lstats = self.reads = 0
+        self.refused = threading.Event()
+
+    def __getattr__(self, name):
+        """Everything else is the operating system's."""
+        return getattr(os, name)
+
+    def _refuse(self, call: str) -> None:
+        if call != self.call or not self.left:
+            return
+        self.left -= 1
+        self.refusals += 1
+        if self.on_refuse is not None:
+            self.on_refuse()
+        self.refused.set()
+        raise PermissionError(13, "Permission denied")
+
+    def lstat(self, path):
+        """Count the looks at the port file."""
+        self.lstats += Path(path).name == PORT_FILE_NAME
+        return os.lstat(path)
+
+    def open(self, path, flags, *args):
+        """Open, unless this open of the port file is one to refuse."""
+        if Path(path).name == PORT_FILE_NAME:
+            self.opens += 1
+            self._refuse("open")
+        try:
+            return os.open(path, flags, *args)
+        except PermissionError:
+            self.refused.set()
+            raise
+
+    def fstat(self, fd):
+        """The stat of the open file, unless it is one to refuse."""
+        self._refuse("fstat")
+        return os.fstat(fd)
+
+    def read(self, fd, count):
+        """Read, unless this read is one to refuse."""
+        self.reads += 1
+        self._refuse("read")
+        return os.read(fd, count)
+
+
 def _no_constants(name: str):
     """Refuse a bare JSON constant, so the wire is proved strict."""
     raise ValueError(f"bare {name} on the wire")
@@ -1446,3 +1508,68 @@ def test_a_fifo_at_the_port_file_path_does_not_park_the_reader(tmp_path):
             with contextlib.suppress(OSError):
                 os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
             reader.join(TIMEOUT)
+
+
+# --- a refused read of the port file -------------------------------------------
+
+
+@pytest.fixture
+def counted_dials(monkeypatch):
+    """The link's dials, each noted and then made."""
+    made: list = []
+    real = socket.create_connection
+
+    def create_connection(address, **kwargs):
+        made.append(address)
+        return real(address, **kwargs)
+
+    monkeypatch.setattr(watch.socket, "create_connection", create_connection)
+    return made
+
+
+def test_a_poll_whose_read_is_refused_is_made_again(
+    tmp_path, monkeypatch, counted_dials
+):
+    refusing = _RefusingOs(times=1)
+    monkeypatch.setattr(watch, "os", refusing)
+    viewer = FakeViewer(tmp_path)
+    link = WatchLink(tmp_path)
+    try:
+        link.poll()
+        assert refusing.refusals == 1
+        assert (link.connected, counted_dials) == (False, [])
+        link.poll()
+        assert link.connected
+        assert len(counted_dials) == 1
+    finally:
+        link.close()
+        viewer.close()
+
+
+def test_a_refused_read_and_then_a_dead_window_cost_one_dial(
+    tmp_path, monkeypatch, counted_dials
+):
+    refusing = _RefusingOs(times=1)
+    monkeypatch.setattr(watch, "os", refusing)
+    FakeViewer(tmp_path, port=dead_port(), accept=False).close()
+    link = WatchLink(tmp_path)
+    link.poll()
+    assert (refusing.refusals, counted_dials) == (1, [])
+    link.poll()
+    link.poll()
+    assert len(counted_dials) == 1
+
+
+@pytest.mark.parametrize("call", ["open", "fstat", "read"])
+def test_a_refused_read_is_none_to_a_caller_that_is_not_strict(
+    tmp_path, monkeypatch, call
+):
+    FakeViewer(tmp_path, accept=False).close()
+    path = tmp_path / PORT_FILE_NAME
+    info = os.lstat(path)
+    identity = (info.st_mtime_ns, info.st_size, info.st_ino)
+    assert watch._read_port_file(path, identity) is not None
+    refusing = _RefusingOs(call, times=1)
+    monkeypatch.setattr(watch, "os", refusing)
+    assert watch._read_port_file(path, identity) is None
+    assert refusing.refusals == 1

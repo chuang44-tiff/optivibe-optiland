@@ -157,6 +157,10 @@ class Made:
 
 @pytest.fixture
 def made(connector, pump_until):
+    # What the test before left is dealt with first: on the offscreen platform it
+    # can take the focus away, and Qt then closes an open list. Two turns.
+    pump_until(lambda: True)
+    pump_until(lambda: True)
     one = Made(connector, pump_until)
     yield one
     if one.switch is not None and isValid(one.switch):

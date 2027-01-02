@@ -88,13 +88,14 @@ _TOKEN_RE = re.compile(r"[0-9a-f]{32}")
 
 
 def _read_port_file(
-    path: Path, identity: tuple[int, int, int]
+    path: Path, identity: tuple[int, int, int], *, strict: bool = False
 ) -> tuple[int, str] | None:
     """Return ``(port, token)`` from a valid port file, or ``None``.
 
     The file is the viewer's and is not trusted: anything malformed, unknown
     or out of range is ignored, and the caller keeps its own record of the
-    file it gave up on, so a stale file costs one attempt, not one per call.
+    file it gave up on, so a stale file costs one attempt, not one per call. A
+    read the system refuses says nothing about the file; see ``strict``.
 
     It is read by descriptor and never by name: ``O_NOFOLLOW``
     where the platform has it, ``O_NONBLOCK`` where it has that too so a FIFO
@@ -110,10 +111,16 @@ def _read_port_file(
         identity: The ``(mtime_ns, size, ino)`` the caller,
             :meth:`WatchLink.poll` or the following thread, took from its
             ``lstat`` before deciding to open this file.
+        strict: Whether a refused read is raised instead of answered with
+            ``None``, so the caller can tell it from a file that is no good.
 
     Returns:
         The port to dial and the token to greet it with, or ``None`` when the
         file is not a port file this link can use.
+
+    Raises:
+        OSError: Only with ``strict``, when the system refuses to open, stat or
+            read the file.
     """
     flags = (
         os.O_RDONLY
@@ -124,6 +131,8 @@ def _read_port_file(
     try:
         fd = os.open(path, flags)
     except OSError:
+        if strict:
+            raise
         return None
     try:
         info = os.fstat(fd)
@@ -133,6 +142,8 @@ def _read_port_file(
             return None
         raw = os.read(fd, MAX_PORT_FILE_BYTES + 1)
     except OSError:
+        if strict:
+            raise
         return None
     finally:
         with contextlib.suppress(OSError):
@@ -273,7 +284,8 @@ class WatchLink:
         directory, empty, too big, owned by someone else on POSIX, or holds
         fields this link cannot use is ignored; each version of a file is
         attempted at most once, so a stale file cannot make every tool call
-        pay the connect timeout again. A link already open to this exact file
+        pay the connect timeout again. A read the system refuses is no attempt:
+        the next call reads the file again. A link already open to this exact file
         is left alone, and a file that has gone away drops the link and the
         memory of it, so the next viewer to write one is found. Nothing this
         method reads, dials or starts may reach the tool that called it: any
@@ -376,7 +388,8 @@ class WatchLink:
 
         With a run armed a version of the port file is tried at once, without
         one after :data:`LOOK_PATIENCE`. It is tried once, plus once more for
-        each run armed after it was tried. Nothing is closed here.
+        each run armed after it was tried. A read the system refuses is no try:
+        the next look reads the file again. Nothing is closed here.
 
         Args:
             signal: The stop signal of the thread that looks. Once set, the grant
@@ -694,8 +707,10 @@ class WatchLink:
         first thing a viewer asks for can never be numbered ahead of the lens
         it is shown. A thread the operating system refuses is never recorded as
         one of the link's, so :meth:`close` has nothing to join that was not
-        started. A version counts as tried when the attempt ends. Nothing is
-        raised, and only the socket made here is ever closed.
+        started. A version counts as tried when the attempt ends, unless the
+        system refused the read of its file: then nothing is noted, and the one
+        more try that a run had granted is there again. Nothing is raised, and
+        only the socket made here is ever closed.
 
         Args:
             identity: The ``(mtime_ns, size, ino)`` of the file being opened,
@@ -707,9 +722,13 @@ class WatchLink:
                 nothing about what was tried changes.
         """
         sock = None
-        installed = unread = False
+        installed = unread = refused = False
         try:
-            fields = _read_port_file(self._path, identity)
+            try:
+                fields = _read_port_file(self._path, identity, strict=True)
+            except OSError:
+                refused = True
+                return
             if fields is None:
                 unread = True
                 return
@@ -769,7 +788,10 @@ class WatchLink:
                         sock.close()
                 with self._cond:
                     given_up = signal is not None and signal.is_set()
-                    if not given_up:
+                    if refused:
+                        if signal is not None and self._attempted == identity:
+                            self._grant = identity  # the one more try was not made
+                    elif not given_up:
                         self._attempted = identity
                 if unread and not given_up:
                     self._forget_if_changed(identity)

@@ -1,0 +1,744 @@
+{
+    "version": 1,
+    "configurations": [
+        {
+            "version": 1.0,
+            "name": null,
+            "aperture": {
+                "type": "EPD",
+                "value": 10
+            },
+            "fields": {
+                "fields": [
+                    {
+                        "x": 0.0,
+                        "y": 0,
+                        "vx": 0.0,
+                        "vy": 0.0,
+                        "weight": 1.0
+                    },
+                    {
+                        "x": 0.0,
+                        "y": 14,
+                        "vx": 0.0,
+                        "vy": 0.0,
+                        "weight": 1.0
+                    },
+                    {
+                        "x": 0.0,
+                        "y": 20,
+                        "vx": 0.0,
+                        "vy": 0.0,
+                        "weight": 1.0
+                    }
+                ],
+                "telecentric": false,
+                "field_definition": {
+                    "field_type": "AngleField"
+                }
+            },
+            "wavelengths": {
+                "wavelengths": [
+                    {
+                        "value": 0.48,
+                        "is_primary": false,
+                        "unit": "um",
+                        "weight": 1.0
+                    },
+                    {
+                        "value": 0.55,
+                        "is_primary": true,
+                        "unit": "um",
+                        "weight": 1.0
+                    },
+                    {
+                        "value": 0.65,
+                        "is_primary": false,
+                        "unit": "um",
+                        "weight": 1.0
+                    }
+                ],
+                "polarization": "ignore"
+            },
+            "apodization": null,
+            "pickups": [],
+            "solves": {
+                "solves": []
+            },
+            "surface_group": {
+                "surfaces": [
+                    {
+                        "type": "ObjectSurface",
+                        "geometry": {
+                            "type": "Plane",
+                            "cs": {
+                                "x": 0.0,
+                                "y": 0.0,
+                                "z": -Infinity,
+                                "rx": 0.0,
+                                "ry": 0.0,
+                                "rz": 0.0,
+                                "reference_cs": null
+                            },
+                            "radius": Infinity
+                        },
+                        "material_post": {
+                            "type": "IdealMaterial",
+                            "propagation_model": {
+                                "class": "HomogeneousPropagation"
+                            },
+                            "index": 1.0,
+                            "absorp": 0.0
+                        },
+                        "comment": "",
+                        "thickness": Infinity
+                    },
+                    {
+                        "type": "Surface",
+                        "thickness": 3.25896,
+                        "geometry": {
+                            "type": "StandardGeometry",
+                            "cs": {
+                                "x": 0.0,
+                                "y": 0.0,
+                                "z": 0.0,
+                                "rx": 0.0,
+                                "ry": 0.0,
+                                "rz": 0.0,
+                                "reference_cs": null
+                            },
+                            "radius": 22.01359,
+                            "conic": 0.0
+                        },
+                        "material_post": {
+                            "type": "Material",
+                            "propagation_model": {
+                                "class": "HomogeneousPropagation"
+                            },
+                            "bounds": "clamp",
+                            "name": "SK16",
+                            "reference": "hikari",
+                            "catalog": null,
+                            "match_policy": "warn",
+                            "robust_search": null,
+                            "min_wavelength": null,
+                            "max_wavelength": null
+                        },
+                        "is_stop": false,
+                        "aperture": null,
+                        "comment": "",
+                        "interaction_model": {
+                            "type": "RefractiveReflectiveModel",
+                            "is_reflective": false,
+                            "coating": null,
+                            "bsdf": null
+                        }
+                    },
+                    {
+                        "type": "Surface",
+                        "thickness": 6.0,
+                        "geometry": {
+                            "type": "StandardGeometry",
+                            "cs": {
+                                "x": 0.0,
+                                "y": 0.0,
+                                "z": 3.25896,
+                                "rx": 0.0,
+                                "ry": 0.0,
+                                "rz": 0.0,
+                                "reference_cs": null
+                            },
+                            "radius": -435.76044,
+                            "conic": 0.0
+                        },
+                        "material_post": {
+                            "type": "IdealMaterial",
+                            "propagation_model": {
+                                "class": "HomogeneousPropagation"
+                            },
+                            "index": 1.0,
+                            "absorp": 0.0
+                        },
+                        "is_stop": false,
+                        "aperture": null,
+                        "comment": "",
+                        "interaction_model": {
+                            "type": "RefractiveReflectiveModel",
+                            "is_reflective": false,
+                            "coating": null,
+                            "bsdf": null
+                        }
+                    },
+                    {
+                        "type": "Surface",
+                        "thickness": 0.99997,
+                        "geometry": {
+                            "type": "StandardGeometry",
+                            "cs": {
+                                "x": 0.0,
+                                "y": 0.0,
+                                "z": 9.25896,
+                                "rx": 0.0,
+                                "ry": 0.0,
+                                "rz": 0.0,
+                                "reference_cs": null
+                            },
+                            "radius": -22.21328,
+                            "conic": 0.0
+                        },
+                        "material_post": {
+                            "type": "Material",
+                            "propagation_model": {
+                                "class": "HomogeneousPropagation"
+                            },
+                            "bounds": "clamp",
+                            "name": "F2",
+                            "reference": "schott",
+                            "catalog": null,
+                            "match_policy": "warn",
+                            "robust_search": null,
+                            "min_wavelength": null,
+                            "max_wavelength": null
+                        },
+                        "is_stop": false,
+                        "aperture": null,
+                        "comment": "",
+                        "interaction_model": {
+                            "type": "RefractiveReflectiveModel",
+                            "is_reflective": false,
+                            "coating": null,
+                            "bsdf": null
+                        }
+                    },
+                    {
+                        "type": "Surface",
+                        "thickness": 4.7,
+                        "geometry": {
+                            "type": "StandardGeometry",
+                            "cs": {
+                                "x": 0.0,
+                                "y": 0.0,
+                                "z": 10.25893,
+                                "rx": 0.0,
+                                "ry": 0.0,
+                                "rz": 0.0,
+                                "reference_cs": null
+                            },
+                            "radius": 20.29192,
+                            "conic": 0.0
+                        },
+                        "material_post": {
+                            "type": "IdealMaterial",
+                            "propagation_model": {
+                                "class": "HomogeneousPropagation"
+                            },
+                            "index": 1.0,
+                            "absorp": 0.0
+                        },
+                        "is_stop": true,
+                        "aperture": null,
+                        "comment": "",
+                        "interaction_model": {
+                            "type": "RefractiveReflectiveModel",
+                            "is_reflective": false,
+                            "coating": null,
+                            "bsdf": null
+                        }
+                    },
+                    {
+                        "type": "Surface",
+                        "thickness": 2.95208,
+                        "geometry": {
+                            "type": "StandardGeometry",
+                            "cs": {
+                                "x": 0.0,
+                                "y": 0.0,
+                                "z": 14.958929999999999,
+                                "rx": 0.0,
+                                "ry": 0.0,
+                                "rz": 0.0,
+                                "reference_cs": null
+                            },
+                            "radius": 79.6836,
+                            "conic": 0.0
+                        },
+                        "material_post": {
+                            "type": "Material",
+                            "propagation_model": {
+                                "class": "HomogeneousPropagation"
+                            },
+                            "bounds": "clamp",
+                            "name": "SK16",
+                            "reference": "hikari",
+                            "catalog": null,
+                            "match_policy": "warn",
+                            "robust_search": null,
+                            "min_wavelength": null,
+                            "max_wavelength": null
+                        },
+                        "is_stop": false,
+                        "aperture": null,
+                        "comment": "",
+                        "interaction_model": {
+                            "type": "RefractiveReflectiveModel",
+                            "is_reflective": false,
+                            "coating": null,
+                            "bsdf": null
+                        }
+                    },
+                    {
+                        "type": "Surface",
+                        "thickness": 42.20778,
+                        "geometry": {
+                            "type": "StandardGeometry",
+                            "cs": {
+                                "x": 0.0,
+                                "y": 0.0,
+                                "z": 17.911009999999997,
+                                "rx": 0.0,
+                                "ry": 0.0,
+                                "rz": 0.0,
+                                "reference_cs": null
+                            },
+                            "radius": -18.39533,
+                            "conic": 0.0
+                        },
+                        "material_post": {
+                            "type": "IdealMaterial",
+                            "propagation_model": {
+                                "class": "HomogeneousPropagation"
+                            },
+                            "index": 1.0,
+                            "absorp": 0.0
+                        },
+                        "is_stop": false,
+                        "aperture": null,
+                        "comment": "",
+                        "interaction_model": {
+                            "type": "RefractiveReflectiveModel",
+                            "is_reflective": false,
+                            "coating": null,
+                            "bsdf": null
+                        }
+                    },
+                    {
+                        "type": "Surface",
+                        "thickness": 0.0,
+                        "geometry": {
+                            "type": "Plane",
+                            "cs": {
+                                "x": 0.0,
+                                "y": 0.0,
+                                "z": 60.11879,
+                                "rx": 0.0,
+                                "ry": 0.0,
+                                "rz": 0.0,
+                                "reference_cs": null
+                            },
+                            "radius": Infinity
+                        },
+                        "material_post": {
+                            "type": "IdealMaterial",
+                            "propagation_model": {
+                                "class": "HomogeneousPropagation"
+                            },
+                            "index": 1.0,
+                            "absorp": 0.0
+                        },
+                        "is_stop": false,
+                        "aperture": null,
+                        "comment": "",
+                        "interaction_model": {
+                            "type": "RefractiveReflectiveModel",
+                            "is_reflective": false,
+                            "coating": null,
+                            "bsdf": null
+                        }
+                    }
+                ]
+            },
+            "ray_tracer": {
+                "ray_aiming_config": {
+                    "mode": "robust",
+                    "max_iter": 10,
+                    "tol": 1e-06
+                }
+            }
+        },
+        {
+            "version": 1.0,
+            "name": null,
+            "aperture": {
+                "type": "EPD",
+                "value": 10
+            },
+            "fields": {
+                "fields": [
+                    {
+                        "x": 0.0,
+                        "y": 0,
+                        "vx": 0.0,
+                        "vy": 0.0,
+                        "weight": 1.0
+                    },
+                    {
+                        "x": 0.0,
+                        "y": 14,
+                        "vx": 0.0,
+                        "vy": 0.0,
+                        "weight": 1.0
+                    },
+                    {
+                        "x": 0.0,
+                        "y": 20,
+                        "vx": 0.0,
+                        "vy": 0.0,
+                        "weight": 1.0
+                    }
+                ],
+                "telecentric": false,
+                "field_definition": {
+                    "field_type": "AngleField"
+                }
+            },
+            "wavelengths": {
+                "wavelengths": [
+                    {
+                        "value": 0.48,
+                        "is_primary": false,
+                        "unit": "um",
+                        "weight": 1.0
+                    },
+                    {
+                        "value": 0.55,
+                        "is_primary": true,
+                        "unit": "um",
+                        "weight": 1.0
+                    },
+                    {
+                        "value": 0.65,
+                        "is_primary": false,
+                        "unit": "um",
+                        "weight": 1.0
+                    }
+                ],
+                "polarization": "ignore"
+            },
+            "apodization": null,
+            "pickups": [],
+            "solves": {
+                "solves": []
+            },
+            "surface_group": {
+                "surfaces": [
+                    {
+                        "type": "ObjectSurface",
+                        "geometry": {
+                            "type": "Plane",
+                            "cs": {
+                                "x": 0.0,
+                                "y": 0.0,
+                                "z": -Infinity,
+                                "rx": 0.0,
+                                "ry": 0.0,
+                                "rz": 0.0,
+                                "reference_cs": null
+                            },
+                            "radius": Infinity
+                        },
+                        "material_post": {
+                            "type": "IdealMaterial",
+                            "propagation_model": {
+                                "class": "HomogeneousPropagation"
+                            },
+                            "index": 1.0,
+                            "absorp": 0.0
+                        },
+                        "comment": "",
+                        "thickness": Infinity
+                    },
+                    {
+                        "type": "Surface",
+                        "thickness": 3.25896,
+                        "geometry": {
+                            "type": "StandardGeometry",
+                            "cs": {
+                                "x": 0.0,
+                                "y": 0.0,
+                                "z": 0.0,
+                                "rx": 0.0,
+                                "ry": 0.0,
+                                "rz": 0.0,
+                                "reference_cs": null
+                            },
+                            "radius": 22.01359,
+                            "conic": 0.0
+                        },
+                        "material_post": {
+                            "type": "Material",
+                            "propagation_model": {
+                                "class": "HomogeneousPropagation"
+                            },
+                            "bounds": "clamp",
+                            "name": "SK16",
+                            "reference": "hikari",
+                            "catalog": null,
+                            "match_policy": "warn",
+                            "robust_search": null,
+                            "min_wavelength": null,
+                            "max_wavelength": null
+                        },
+                        "is_stop": false,
+                        "aperture": null,
+                        "comment": "",
+                        "interaction_model": {
+                            "type": "RefractiveReflectiveModel",
+                            "is_reflective": false,
+                            "coating": null,
+                            "bsdf": null
+                        }
+                    },
+                    {
+                        "type": "Surface",
+                        "thickness": 9.0,
+                        "geometry": {
+                            "type": "StandardGeometry",
+                            "cs": {
+                                "x": 0.0,
+                                "y": 0.0,
+                                "z": 3.25896,
+                                "rx": 0.0,
+                                "ry": 0.0,
+                                "rz": 0.0,
+                                "reference_cs": null
+                            },
+                            "radius": -435.76044,
+                            "conic": 0.0
+                        },
+                        "material_post": {
+                            "type": "IdealMaterial",
+                            "propagation_model": {
+                                "class": "HomogeneousPropagation"
+                            },
+                            "index": 1.0,
+                            "absorp": 0.0
+                        },
+                        "is_stop": false,
+                        "aperture": null,
+                        "comment": "",
+                        "interaction_model": {
+                            "type": "RefractiveReflectiveModel",
+                            "is_reflective": false,
+                            "coating": null,
+                            "bsdf": null
+                        }
+                    },
+                    {
+                        "type": "Surface",
+                        "thickness": 0.99997,
+                        "geometry": {
+                            "type": "StandardGeometry",
+                            "cs": {
+                                "x": 0.0,
+                                "y": 0.0,
+                                "z": 12.25896,
+                                "rx": 0.0,
+                                "ry": 0.0,
+                                "rz": 0.0,
+                                "reference_cs": null
+                            },
+                            "radius": -22.21328,
+                            "conic": 0.0
+                        },
+                        "material_post": {
+                            "type": "Material",
+                            "propagation_model": {
+                                "class": "HomogeneousPropagation"
+                            },
+                            "bounds": "clamp",
+                            "name": "F2",
+                            "reference": "schott",
+                            "catalog": null,
+                            "match_policy": "warn",
+                            "robust_search": null,
+                            "min_wavelength": null,
+                            "max_wavelength": null
+                        },
+                        "is_stop": false,
+                        "aperture": null,
+                        "comment": "",
+                        "interaction_model": {
+                            "type": "RefractiveReflectiveModel",
+                            "is_reflective": false,
+                            "coating": null,
+                            "bsdf": null
+                        }
+                    },
+                    {
+                        "type": "Surface",
+                        "thickness": 7.0,
+                        "geometry": {
+                            "type": "StandardGeometry",
+                            "cs": {
+                                "x": 0.0,
+                                "y": 0.0,
+                                "z": 13.25893,
+                                "rx": 0.0,
+                                "ry": 0.0,
+                                "rz": 0.0,
+                                "reference_cs": null
+                            },
+                            "radius": 20.29192,
+                            "conic": 0.0
+                        },
+                        "material_post": {
+                            "type": "IdealMaterial",
+                            "propagation_model": {
+                                "class": "HomogeneousPropagation"
+                            },
+                            "index": 1.0,
+                            "absorp": 0.0
+                        },
+                        "is_stop": true,
+                        "aperture": null,
+                        "comment": "",
+                        "interaction_model": {
+                            "type": "RefractiveReflectiveModel",
+                            "is_reflective": false,
+                            "coating": null,
+                            "bsdf": null
+                        }
+                    },
+                    {
+                        "type": "Surface",
+                        "thickness": 2.95208,
+                        "geometry": {
+                            "type": "StandardGeometry",
+                            "cs": {
+                                "x": 0.0,
+                                "y": 0.0,
+                                "z": 20.25893,
+                                "rx": 0.0,
+                                "ry": 0.0,
+                                "rz": 0.0,
+                                "reference_cs": null
+                            },
+                            "radius": 79.6836,
+                            "conic": 0.0
+                        },
+                        "material_post": {
+                            "type": "Material",
+                            "propagation_model": {
+                                "class": "HomogeneousPropagation"
+                            },
+                            "bounds": "clamp",
+                            "name": "SK16",
+                            "reference": "hikari",
+                            "catalog": null,
+                            "match_policy": "warn",
+                            "robust_search": null,
+                            "min_wavelength": null,
+                            "max_wavelength": null
+                        },
+                        "is_stop": false,
+                        "aperture": null,
+                        "comment": "",
+                        "interaction_model": {
+                            "type": "RefractiveReflectiveModel",
+                            "is_reflective": false,
+                            "coating": null,
+                            "bsdf": null
+                        }
+                    },
+                    {
+                        "type": "Surface",
+                        "thickness": 42.20778,
+                        "geometry": {
+                            "type": "StandardGeometry",
+                            "cs": {
+                                "x": 0.0,
+                                "y": 0.0,
+                                "z": 23.211009999999998,
+                                "rx": 0.0,
+                                "ry": 0.0,
+                                "rz": 0.0,
+                                "reference_cs": null
+                            },
+                            "radius": -18.39533,
+                            "conic": 0.0
+                        },
+                        "material_post": {
+                            "type": "IdealMaterial",
+                            "propagation_model": {
+                                "class": "HomogeneousPropagation"
+                            },
+                            "index": 1.0,
+                            "absorp": 0.0
+                        },
+                        "is_stop": false,
+                        "aperture": null,
+                        "comment": "",
+                        "interaction_model": {
+                            "type": "RefractiveReflectiveModel",
+                            "is_reflective": false,
+                            "coating": null,
+                            "bsdf": null
+                        }
+                    },
+                    {
+                        "type": "Surface",
+                        "thickness": 0.0,
+                        "geometry": {
+                            "type": "Plane",
+                            "cs": {
+                                "x": 0.0,
+                                "y": 0.0,
+                                "z": 65.41879,
+                                "rx": 0.0,
+                                "ry": 0.0,
+                                "rz": 0.0,
+                                "reference_cs": null
+                            },
+                            "radius": Infinity
+                        },
+                        "material_post": {
+                            "type": "IdealMaterial",
+                            "propagation_model": {
+                                "class": "HomogeneousPropagation"
+                            },
+                            "index": 1.0,
+                            "absorp": 0.0
+                        },
+                        "is_stop": false,
+                        "aperture": null,
+                        "comment": "",
+                        "interaction_model": {
+                            "type": "RefractiveReflectiveModel",
+                            "is_reflective": false,
+                            "coating": null,
+                            "bsdf": null
+                        }
+                    }
+                ]
+            },
+            "ray_tracer": {
+                "ray_aiming_config": {
+                    "mode": "robust",
+                    "max_iter": 10,
+                    "tol": 1e-06
+                }
+            }
+        }
+    ],
+    "links": [],
+    "optivibe_zoom": {
+        "names": [
+            "wide",
+            "tele"
+        ],
+        "surfaces": [
+            2,
+            4
+        ]
+    }
+}

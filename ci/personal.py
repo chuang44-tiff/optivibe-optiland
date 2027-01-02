@@ -69,16 +69,24 @@ def git(root: Path, *arguments: str) -> bytes:
     return subprocess.run(command, cwd=root, stdout=subprocess.PIPE, check=True).stdout
 
 
-def text_of(path: Path) -> str:
-    """What a file says; nothing for a binary one, the target for a link."""
+def readings_of(path: Path) -> list[str]:
+    """What a file says, as ``readings``; the target for a link."""
     if path.is_symlink():
-        return os.readlink(path)
-    if not path.is_file():
-        return ""
-    data = path.read_bytes()
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return data.decode("utf-16", errors="replace")
-    return "" if b"\0" in data else data.decode(errors="replace")
+        return [os.readlink(path)]
+    return readings(path.read_bytes()) if path.is_file() else []
+
+
+def readings(data: bytes) -> list[str]:
+    """The ways to read the bytes of a file; none for a binary one.
+
+    As git does, only a NUL in the first 8000 bytes makes a file binary. One that
+    begins like UTF-16 is read both ways: other lines may stand in it as well.
+    """
+    wide = data.startswith((b"\xff\xfe", b"\xfe\xff"))
+    if not wide and b"\0" in data[:8000]:
+        return []
+    narrow = data.decode(errors="replace")
+    return [data.decode("utf-16", errors="replace"), narrow] if wide else [narrow]
 
 
 def in_files(root: Path) -> list[str]:
@@ -89,9 +97,39 @@ def in_files(root: Path) -> list[str]:
         in_name = kinds(f"/{name}")  # Users/<somebody>/x too
         found += [f"the name of a file: {kind}" for kind in in_name]
         shown = "a file with such a name" if in_name else name
-        for number, line in enumerate(text_of(root / name).splitlines(), 1):
-            found += [f"{shown}:{number}: {kind}" for kind in kinds(line)]
+        for text in readings_of(root / name):
+            for number, line in enumerate(text.splitlines(), 1):
+                found += [f"{shown}:{number}: {kind}" for kind in kinds(line)]
     return found
+
+
+def added_lines(root: Path, commit: str) -> list[str]:
+    """The lines of a commit's files that no parent's version of the file has.
+
+    The files are read whole, not as a patch: git shows no lines of a file it takes
+    as binary, which is any text in UTF-16 or with ``-diff`` in ``.gitattributes``.
+    """
+    # of a merge, only the files that differ from every side
+    changed = ("--root", "-r", "-c", "-z", "--no-commit-id", "--no-renames", "--raw")
+    fields = os.fsdecode(git(root, "diff-tree", *changed, commit)).split("\0")
+    added = []
+    for entry in fields[::2]:  # each is followed by the file's name
+        if not entry:
+            continue
+        sides = entry.count(":")  # one for each parent
+        modes, blobs = (entry.split()[i : i + sides + 1] for i in (0, sides + 1))
+        *old, new = (
+            # a file that is not there has mode 0, a submodule is no blob
+            readings(git(root, "cat-file", "blob", blob))
+            if mode.lstrip(":") not in ("000000", "160000")
+            else []
+            for mode, blob in zip(modes, blobs, strict=True)
+        )
+        known = {line for texts in old for text in texts for line in text.splitlines()}
+        added += [
+            line for text in new for line in text.splitlines() if line not in known
+        ]
+    return added
 
 
 def in_commits(root: Path, base: str, contributor: bool = False) -> list[str]:
@@ -101,27 +139,17 @@ def in_commits(root: Path, base: str, contributor: bool = False) -> list[str]:
     """
     git(root, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}")
     found = []
-    listed = git(root, "rev-list", "--parents", f"{base}..HEAD").decode()
-    for commit, *parents in map(str.split, listed.splitlines()):
-        show = ("show", "--no-color", "--no-textconv")
+    listed = git(root, "rev-list", f"{base}..HEAD").decode()
+    for commit in listed.splitlines():
         parts = {
-            part: git(root, *show, "-s", f"--format={form}", commit)
+            part: git(root, "show", "--no-color", "-s", f"--format={form}", commit)
             for part, form in (
                 ("author", "%an <%ae>"),
                 ("committer", "%cn <%ce>"),
                 ("message", "%B"),
             )
         }
-        # one mark for each parent: of a merge, only what no side had
-        mark = b"+" * max(1, len(parents))
-        patch = git(root, *show, "--format=", "--cc", "-U0", commit).split(b"\n")
-        added, in_hunk = [], False
-        for line in patch:
-            # a file's header has a line with +++ too
-            in_hunk = line.startswith(b"@@") or in_hunk and line[:5] != b"diff "
-            if in_hunk and line.startswith(mark):
-                added.append(line[len(mark) :])
-        parts["added lines"] = b"\n".join(added)
+        parts["added lines"] = "\n".join(added_lines(root, commit)).encode()
         # a renamed file is a new name
         new = ("--root", "-r", "--cc", "-z", "--no-commit-id", "--name-only")
         names = git(root, "diff-tree", *new, "--diff-filter=A", commit)
