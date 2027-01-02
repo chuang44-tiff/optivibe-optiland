@@ -16,12 +16,16 @@ import copy
 import json
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import optiland.backend as be
 from optiland.fileio.optiland_handler import OptilandEncoder
-from optiland.optic import Optic
+
+from optivibe_optiland.design.links import lens_from_data
+
+if TYPE_CHECKING:
+    from optiland.optic import Optic
 
 __all__ = [
     "Zoom",
@@ -269,7 +273,7 @@ def _read_zoom(data: Any) -> tuple[Optic, list[dict[str, Any]]]:
                 f"configuration {index}: pickups and solves must be there and empty"
             )
     try:
-        lens = Optic.from_dict(configs[0])
+        lens = lens_from_data(configs[0])
     except Exception as exc:
         raise ZoomFileError(
             f"configuration 0 could not be read: {type(exc).__name__}: {exc}"
@@ -296,16 +300,30 @@ def _same_value(built: Any, held: Any, path: str) -> bool:
         return True
     if not (_is_number(built) and _is_number(held)):
         return False
+    # a stored 0 was not set; the object's place is compared by its z
+    if path == "/surface_group/surfaces/0/thickness" and held == 0:
+        return True
     # a gap or a vertex position of 0 has no relative tolerance
     absolute = _GAP_TOL if path.endswith(("/thickness", "/cs/z")) else 0.0
     return math.isclose(built, held, rel_tol=1e-9, abs_tol=absolute)
 
 
 def _difference(built: Any, held: Any, path: str = "") -> str | None:
-    """Return the path of the first difference, keys in sorted order, or None."""
+    """Return the path of the first difference, keys in sorted order, or None.
+
+    A key that ``held`` lacks and whose value in ``built`` is None is no
+    difference: the file does not mention it and the lens has none. Nor is the
+    ``surface_type`` "paraxial" of an ideal lens, which Optiland 0.7.1 does not
+    write.
+    """
     if isinstance(built, dict) and isinstance(held, dict):
         for key in sorted(built.keys() | held.keys()):
             at = f"{path}/{key}"
+            if key not in held and (
+                built[key] is None
+                or (key == "surface_type" and built[key] == "paraxial")
+            ):
+                continue
             if key not in built or key not in held:
                 return at
             found = _difference(built[key], held[key], at)

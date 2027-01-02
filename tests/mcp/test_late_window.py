@@ -34,6 +34,7 @@ from optivibe_optiland.session import DesignSession  # noqa: E402
 from optivibe_optiland.watch import WatchLink  # noqa: E402
 
 from test_get_viewer_lens import _Answering, _ok, _sample_optic, _wire  # noqa: E402
+from test_watch import _RefusingOs  # noqa: E402
 from test_watch_events import (  # noqa: E402
     COOKE_RADIUS_1,
     ONE_RADIUS,
@@ -1151,3 +1152,256 @@ def test_an_observer_that_cannot_be_made_leaves_nothing_armed(
     with pytest.raises(RuntimeError, match="no observer"):
         session.optimize(handle, ONE_RADIUS, [RMS], floors=None)
     assert not session._watch.is_active()
+
+
+# --- a refused read of the port file -------------------------------------------
+
+
+def _refusing(monkeypatch, call: str = "open", times: int = 0, on_refuse=None):
+    stand = _RefusingOs(call, times, on_refuse)
+    monkeypatch.setattr(watch, "os", stand)
+    return stand
+
+
+def _a_window_joins_a_tolerance_run(made, tmp_path, monkeypatch) -> None:
+    """A window appears inside a tolerance run, is greeted and stops the run."""
+    session = _session(made, tmp_path)
+    handle = session.load_lens(sample="CookeTriplet")["handle"]
+    token = CancelToken()
+    monkeypatch.setattr(session_module, "_new_cancel_token", lambda: token)
+    box: dict = {}
+    real = MonteCarlo.run
+
+    def run(self, *args, **kwargs):
+        viewer = box["viewer"] = FakeViewer(tmp_path)
+        made.append(viewer)
+        viewer.wait_for_count(3, timeout=WIDE)
+        viewer.send({"cmd": "stop"})
+        box["stopped"] = _wait_until_cancelled(token, WIDE)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(MonteCarlo, "run", run)
+    session._watch.follow()
+
+    result = session.tolerance_monte_carlo(
+        handle,
+        tolerances=[{"type": "radius", "surface": 1, "limit": 0.05}],
+        operands=[{"type": "rms_spot_size", "Hx": 0.0, "Hy": 0.0}],
+        trials=20,
+    )
+
+    assert box["stopped"]
+    assert result["stop_reason"] == "cancelled"
+    events = box["viewer"].wait_for_count(3, timeout=WIDE)
+    assert _kinds(events[:3]) == ["hello", "lens", "run:start"]
+    assert events[2]["tool"] == "tolerance_monte_carlo"
+
+
+def test_a_window_whose_file_is_refused_once_joins_the_run(
+    made, tmp_path, monkeypatch, quick
+):
+    refusing = _refusing(monkeypatch, times=1)
+    _a_window_joins_a_tolerance_run(made, tmp_path, monkeypatch)
+    assert refusing.refusals == 1
+
+
+@pytest.mark.parametrize("call", ["open", "fstat", "read"])
+def test_a_look_whose_read_is_refused_dials_at_the_next(
+    made, tmp_path, dials, monkeypatch, call
+):
+    refusing = _refusing(monkeypatch, call, times=1)
+    link = _link(made, tmp_path)
+    _window(made, tmp_path)
+    link.arm(CancelToken())
+    link._look(threading.Event())
+    assert refusing.refusals == 1
+    assert (dials.count, link.connected) == (0, False)
+    link._look(threading.Event())
+    assert (dials.count, link.connected) == (1, True)
+
+
+def test_a_refused_read_does_not_start_the_patience_again(
+    made, tmp_path, dials, monkeypatch
+):
+    clock = _Clock()
+    link = _link(made, tmp_path, clock=clock)
+    link.keep(LENS)
+    _window(made, tmp_path)
+    refusing = _refusing(monkeypatch, times=1)
+    link._look(threading.Event())
+    clock.value = 3.0
+    link._look(threading.Event())
+    assert (refusing.refusals, dials.count) == (1, 0)
+    link._look(threading.Event())
+    assert dials.count == 1
+
+
+def test_a_file_that_is_gone_at_the_open_was_not_tried(made, tmp_path, dials):
+    _window(made, tmp_path)
+    away = tmp_path / "away"
+    moves = [lambda: link.path.rename(away)]
+
+    def clock() -> float:  # read between the lstat and the open
+        if moves:
+            moves.pop()()
+        return 0.0
+
+    link = _link(made, tmp_path, clock=clock)
+    link.arm(CancelToken())
+    link._look(threading.Event())
+    assert (moves, dials.count) == ([], 0)
+    away.rename(link.path)  # the same version comes back
+    link._look(threading.Event())
+    assert dials.count == 1
+
+
+def test_a_granted_try_that_is_refused_is_still_to_be_made(
+    made, tmp_path, dials, monkeypatch
+):
+    link, look = _turned_away(made, tmp_path)
+    link.arm(CancelToken())
+    refusing = _refusing(monkeypatch, times=1)
+    look()
+    assert (refusing.refusals, dials.count) == (1, 1)
+    link.poll()
+    assert dials.count == 1  # not poll's
+    look()
+    assert dials.count == 2
+    look()
+    assert dials.count == 2
+
+
+def test_the_grant_of_a_refused_try_is_there_for_the_next_thread(
+    made, tmp_path, dials, monkeypatch
+):
+    link, look = _turned_away(made, tmp_path)
+    link.arm(CancelToken())
+    signal = threading.Event()
+    refusing = _refusing(monkeypatch, times=1, on_refuse=signal.set)
+    link._look(signal)
+    assert (refusing.refusals, signal.is_set()) == (1, True)
+    link.poll()
+    assert dials.count == 1
+    look()  # the next thread
+    assert dials.count == 2
+
+
+def test_a_first_attempt_that_is_refused_makes_no_grant(
+    made, tmp_path, dials, monkeypatch
+):
+    link = _link(made, tmp_path)
+    link.arm(CancelToken())
+    _dead_window(tmp_path)
+    refusing = _refusing(monkeypatch, times=1)
+    link._look(threading.Event())
+    assert (refusing.refusals, dials.count) == (1, 0)
+    link.poll()
+    assert dials.count == 1
+    link._look(threading.Event())
+    assert dials.count == 1
+
+
+def test_a_file_that_goes_while_the_granted_try_is_refused_takes_the_grant(
+    made, tmp_path, dials, monkeypatch
+):
+    link, look = _turned_away(made, tmp_path)
+    link.arm(CancelToken())
+    away = tmp_path / "away"
+
+    def gone() -> None:
+        link.path.rename(away)
+        link.poll()
+
+    refusing = _refusing(monkeypatch, times=1, on_refuse=gone)
+    look()
+    assert (refusing.refusals, dials.count) == (1, 1)
+    away.rename(link.path)  # the same version comes back
+    link.poll()
+    assert dials.count == 2
+    look()
+    assert dials.count == 2
+
+
+@pytest.mark.parametrize("way", ["look", "poll"])
+def test_a_file_that_stays_refused_is_opened_once_a_time(
+    made, tmp_path, dials, monkeypatch, way
+):
+    refusing = _refusing(monkeypatch, times=1000)
+    link = _link(made, tmp_path)
+    _window(made, tmp_path)
+    link.arm(CancelToken())
+
+    def once() -> None:
+        if way == "look":
+            link._look(threading.Event())
+        else:
+            link._poll_once()  # what poll would swallow is raised here
+
+    for number in range(1, 6):
+        once()
+        assert (refusing.lstats, refusing.opens) == (number, number)
+    assert (dials.count, link.connected) == (0, False)
+    refusing.left = 0
+    once()
+    assert (dials.count, link.connected) == (1, True)
+
+
+def test_a_malformed_file_is_read_once(made, tmp_path, dials, monkeypatch):
+    refusing = _refusing(monkeypatch)
+    link = _link(made, tmp_path)
+    link.path.write_bytes(b"not json")
+    link.arm(CancelToken())
+    for _ in range(5):
+        link._look(threading.Event())
+    assert (refusing.opens, refusing.reads, dials.count) == (1, 1, 0)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows refuses a file being renamed")
+def test_a_window_whose_file_the_system_refuses_joins_the_run(
+    made, tmp_path, monkeypatch, quick
+):
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    refusing = _refusing(monkeypatch)  # refuses nothing: it watches the system
+
+    own = tmp_path / "own"  # with no handle on it the same open goes through
+    own.mkdir()
+    FakeViewer(own, accept=False).close()
+    info = os.lstat(own / watch.PORT_FILE_NAME)
+    identity = (info.st_mtime_ns, info.st_size, info.st_ino)
+    assert watch._read_port_file(own / watch.PORT_FILE_NAME, identity) is not None
+    assert not refusing.refused.is_set()
+
+    real = os.replace
+    held: list = []
+
+    def replace(source, target, **kwargs):
+        if os.path.basename(target) != watch.PORT_FILE_NAME:
+            return real(source, target, **kwargs)
+        # DELETE and SYNCHRONIZE, shared with everybody, on an existing file:
+        # the handle the rename itself holds, taken before it
+        handle = kernel.CreateFileW(str(source), 0x00110000, 7, None, 3, 0, None)
+        assert handle != wintypes.HANDLE(-1).value, ctypes.get_last_error()
+        try:
+            real(source, target, **kwargs)
+            assert refusing.refused.wait(WIDE), "the open was not refused"
+            held.append(target)
+        finally:
+            kernel.CloseHandle(handle)
+
+    monkeypatch.setattr(os, "replace", replace)
+    _a_window_joins_a_tolerance_run(made, tmp_path, monkeypatch)
+    assert len(held) == 1

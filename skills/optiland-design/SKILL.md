@@ -210,6 +210,9 @@ Telecentric on the object side: aperture `objectNA`, fields by object height, th
    To see which limits can be loosened and which must be tightened, run
    `tolerance_inverse`. Its limits hold for one tolerance at a time, so check the budget
    you choose from them with `tolerance_monte_carlo`.
+   For a yield, and for the limits of tilts and decenters, give every field off the axis
+   on all four sides ([0, 1] also as [-1, 0], [0, -1] and [1, 0]; a corner in all four
+   corners): one side alone can read far too good.
 8. **Keep or revert by the rule from step 2**, written before you saw numbers. Work on
    `copy_lens` copies so the start survives; revert = go back to the start handle (or
    `load_lens` a saved candidate file). `save_candidate(handle, name,

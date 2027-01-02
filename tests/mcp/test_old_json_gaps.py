@@ -7,8 +7,10 @@ with ``z=`` stores 0 too. The mutations these catch are named in each test.
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -19,6 +21,7 @@ import optiland.backend as be  # noqa: E402
 from optiland import samples  # noqa: E402
 from optiland.coordinate_system import CoordinateSystem  # noqa: E402
 from optiland.fileio import load_optiland_file, save_optiland_file  # noqa: E402
+from optiland.materials import IdealMaterial  # noqa: E402
 from optiland.optic import Optic  # noqa: E402
 from optiland.paraxial_path import (  # noqa: E402
     UnsupportedParaxialGeometryError,
@@ -26,6 +29,7 @@ from optiland.paraxial_path import (  # noqa: E402
 )
 
 from optivibe_optiland.design import links  # noqa: E402
+from optivibe_optiland.design.verify import verify_system  # noqa: E402
 from optivibe_optiland.session import DesignSession  # noqa: E402
 
 from test_folded_lens import _fold90  # noqa: E402
@@ -271,6 +275,69 @@ def test_a_changed_gap_of_a_loaded_near_object_lens_leaves_the_others(tmp_path):
     assert _close(gaps, [100.0, 4.0, 50.0]), gaps
 
 
+def _datum(first: float) -> Optic:
+    """Object 200 mm in front of surface 1, which is at z = ``first``; gaps 5
+    and 75, all stored right.
+    """
+    lens = Optic()
+    add = lens.surfaces.add
+    add(index=0, z=first - 200.0)
+    add(index=1, z=first, radius=50.0, material="N-BK7", is_stop=True)
+    add(index=2, z=first + 5.0, radius=-50.0)
+    add(index=3, z=first + 80.0)
+    lens.set_aperture("EPD", 5.0)
+    lens.fields.set_type("object_height")
+    lens.fields.add(y=0.0)
+    lens.wavelengths.add(0.55, is_primary=True)
+    for surface, gap in zip(lens.surfaces.surfaces, (200.0, 5.0, 75.0)):
+        surface.thickness = gap
+    return lens
+
+
+def _image_distance(lens) -> float:
+    """The paraxial image distance behind the last lens surface."""
+    y, u = lens.paraxial.marginal_ray()
+    return -_value(y[2]) / _value(u[2])
+
+
+@pytest.mark.usefixtures("numpy_entry")
+@pytest.mark.parametrize("first", [7.0, 200.0], ids=["surface_1_at_7", "object_at_0"])
+def test_a_near_object_keeps_its_distance(tmp_path, first):
+    """Mutations: surface 1 moved only when a value was changed; the object's z
+    left out of the move.
+    """
+    lens = _datum(first)
+    stored = [s.thickness for s in lens.surfaces.surfaces]
+    links.gaps_from_positions(lens)
+    assert _places(lens) == [-200.0, 0.0, 5.0, 80.0]
+    assert all(
+        s.thickness is value
+        for s, value in zip(lens.surfaces.surfaces, stored, strict=True)
+    )
+
+    found = []
+    for name, datum in (("moved", first), ("at_0", 0.0)):
+        save_optiland_file(_datum(datum), str(tmp_path / f"{name}.json"))
+        session = DesignSession(tmp_path)
+        handle = session.load_lens(path=f"{name}.json")["handle"]
+        session.set_surface(handle, 1, thickness=6.0)
+        lens = session._lenses[handle]
+        assert _close(_gaps(lens), [200.0, 6.0, 75.0]), _gaps(lens)
+        found.append(_image_distance(lens))
+    assert math.isclose(found[0], found[1], rel_tol=1e-9), found
+
+
+def test_a_near_object_lens_with_surface_1_at_0_is_not_written(set_test_backend):
+    """Mutation: surface 1 moved also when it is at z = 0."""
+    lens = _datum(0.0)
+    places = [s.geometry.cs.z for s in lens.surfaces.surfaces]
+    links.gaps_from_positions(lens)
+    assert all(
+        s.geometry.cs.z is value
+        for s, value in zip(lens.surfaces.surfaces, places, strict=True)
+    )
+
+
 # -- 4: left alone -----------------------------------------------------------
 
 
@@ -339,6 +406,49 @@ def test_a_lens_that_cannot_be_measured_is_left_alone(set_test_backend, case):
     after = state()
     assert all(a is b for (a, _), (b, _) in zip(after, before, strict=True))
     assert [z for _, z in after] == [z for _, z in before]
+
+
+def _near_folded():
+    lens = _folded()
+    for surface in lens.surfaces.surfaces[1:]:  # surface 1 is at z = 0
+        surface.geometry.cs.z = surface.geometry.cs.z + 7.0
+    lens.surfaces[0].geometry.cs.z = be.array(-193.0)
+    with pytest.raises(UnsupportedParaxialGeometryError):
+        require_global_z_geometry(lens.surfaces, "the test")
+    return lens
+
+
+def _near_framed():
+    lens = _datum(7.0)
+    lens.surfaces[2].geometry.cs.reference_cs = CoordinateSystem(z=1.0)
+    require_global_z_geometry(lens.surfaces, "the test")
+    return lens
+
+
+def _near_nan():
+    lens = _datum(7.0)
+    lens.surfaces[2].geometry.cs.z = be.array(float("nan"))
+    return lens
+
+
+@pytest.mark.parametrize(
+    "make_lens",
+    [_near_folded, _near_framed, _near_nan],
+    ids=["folded", "reference_cs", "nan_position"],
+)
+def test_a_near_object_lens_that_cannot_be_measured_is_left_alone(
+    set_test_backend, make_lens
+):
+    """Mutation: the move done before the conditions that leave a lens alone."""
+    lens = make_lens()
+    surfaces = lens.surfaces.surfaces
+    assert _value(surfaces[1].geometry.cs.z) != 0
+    before = [(s.thickness, s.geometry.cs.z) for s in surfaces]
+    links.gaps_from_positions(lens)
+    assert all(
+        s.thickness is gap and s.geometry.cs.z is z
+        for s, (gap, z) in zip(surfaces, before, strict=True)
+    )
 
 
 # -- 5: a lens that agrees ---------------------------------------------------
@@ -557,9 +667,7 @@ def test_a_window_file_with_a_table_loads_as_a_zoom(tmp_path):
 
 @pytest.mark.usefixtures("numpy_entry")
 def test_a_zoom_file_with_a_stored_0_for_the_object_loads(tmp_path):
-    """Mutations: the call in _keep_zoom left out (the object shows 0); the rule
-    run before the zoom file is compared (the file is refused).
-    """
+    """Mutation: the call in _keep_zoom left out (the object shows 0)."""
     session = DesignSession(tmp_path)
     handle = session.load_lens(sample="CookeTriplet")["handle"]
     session.set_zoom(
@@ -671,3 +779,295 @@ def test_tolerance_and_verify_answer_as_on_the_file_with_gaps(tmp_path):
         )
         found[name] = [sensitivity, session.verify_lens(handle)]
     _same(found["old"], found["good"])
+
+
+# -- 8: ideal lenses ---------------------------------------------------------
+
+
+def _without_kinds(data: dict) -> dict:
+    """The data as Optiland 0.7.1 writes it: no surface says its kind."""
+    for surface in data["surface_group"]["surfaces"]:
+        surface.pop("surface_type", None)
+    return data
+
+
+def _ideal_file(path, lens, gui=None) -> None:
+    save_optiland_file(lens, str(path))
+    data = _without_kinds(_read(path))
+    if gui is not None:
+        data["gui"] = gui
+    _write(path, data)
+
+
+def _lit(lens) -> Optic:
+    lens.set_aperture("EPD", 8.0)
+    lens.fields.set_type("angle")
+    lens.fields.add(y=0)
+    lens.fields.add(y=3)
+    lens.wavelengths.add(0.55, is_primary=True)
+    return lens
+
+
+def _ideal_lens(**surface) -> Optic:
+    """An ideal lens or mirror of 60 mm at surface 1, then the image."""
+    lens = Optic()
+    lens.surfaces.add(index=0, thickness=be.inf)
+    one = {"thickness": 60, "surface_type": "paraxial", "f": 60, "is_stop": True}
+    lens.surfaces.add(index=1, **{**one, **surface})
+    lens.surfaces.add(index=2)
+    return _lit(lens)
+
+
+def _ideal_mirror() -> Optic:
+    return _ideal_lens(material="mirror", thickness=-60)
+
+
+def _ideal_before_a_fold() -> Optic:
+    """An ideal lens of 60 mm, a plane mirror at 45 degrees, the image."""
+    lens = Optic()
+    add = lens.surfaces.add
+    add(index=0, z=-be.inf)
+    add(index=1, z=0.0, surface_type="paraxial", f=60, is_stop=True)
+    add(index=2, z=20.0, rx=math.pi / 4, material="mirror")
+    add(index=3, y=30.0, z=20.0, rx=-math.pi / 2)
+    lens.surfaces[1].thickness, lens.surfaces[2].thickness = 20.0, -30.0
+    with pytest.raises(UnsupportedParaxialGeometryError):
+        require_global_z_geometry(lens.surfaces, "the test")
+    return _lit(lens)
+
+
+def _ideal_and_glass() -> Optic:
+    """An ideal lens of 60 mm, the stop, a glass lens of 80 mm.
+
+    The glass lens has n = 1.5, its curved face (R = 40) first: f = 40 / 0.5,
+    and its front principal plane is on that face.
+    """
+    lens = Optic()
+    add = lens.surfaces.add
+    add(index=0, thickness=be.inf)
+    add(index=1, surface_type="paraxial", f=60, thickness=10)
+    add(index=2, thickness=15, is_stop=True)
+    add(index=3, radius=40, thickness=4, material=IdealMaterial(1.5))
+    add(index=4, thickness=80)
+    add(index=5)
+    return _lit(lens)
+
+
+def _efl(session, handle, **where) -> float:
+    return session.evaluate(handle, ["efl_mm"], **where)["rows"][0]["value"]
+
+
+@pytest.mark.usefixtures("numpy_entry")
+def test_an_ideal_lens_of_a_file_keeps_its_focal_length(tmp_path):
+    """Mutation: the call in load_lens left out."""
+    built = _ideal_lens()
+    _ideal_file(tmp_path / "old.json", built)
+    session = DesignSession(tmp_path)
+    handle = session.load_lens(path="old.json")["handle"]
+    assert _efl(session, handle) == pytest.approx(60.0)
+    assert session.first_order(handle)["EFL"] == pytest.approx(60.0)
+    loaded, before = (
+        _value(lens.trace_generic(0, 1, 0, 1, 0.55).y)
+        for lens in (session._lenses[handle], built)
+    )
+    assert loaded == pytest.approx(before, rel=0, abs=1e-12)
+
+
+@pytest.mark.usefixtures("numpy_entry")
+def test_every_ideal_lens_of_a_file_keeps_its_focal_length(tmp_path):
+    """Mutation: only the first ideal lens named."""
+    lens = Optic()
+    add = lens.surfaces.add
+    add(index=0, thickness=be.inf)
+    add(index=1, surface_type="paraxial", f=60, thickness=50, is_stop=True)
+    add(index=2, surface_type="paraxial", f=90, thickness=50)
+    add(index=3)
+    _ideal_file(tmp_path / "old.json", _lit(lens))
+    session = DesignSession(tmp_path)
+    handle = session.load_lens(path="old.json")["handle"]
+    # 1 / f = 1 / 60 + 1 / 90 - 50 / (60 * 90)
+    assert _efl(session, handle) == pytest.approx(54.0)
+
+
+def test_a_lens_rebuilt_without_its_links_has_its_ideal_lens(set_test_backend):
+    """Mutation: the call in lens_without_links left out."""
+    built = _ideal_lens()
+    built.surfaces.add(index=2, thickness=60)
+    built.pickups.add(1, "thickness", 2)
+    data = json.loads(json.dumps(built.to_dict(), default=float))  # as a file
+    data = _without_kinds(data)
+    assert links.has_links(data)
+    lens, _texts = links.lens_without_links(data)
+    assert lens.surfaces[1].surface_type == "paraxial"
+    assert _value(lens.paraxial.f2()) == pytest.approx(60.0)
+
+
+@pytest.mark.usefixtures("numpy_entry")
+@pytest.mark.parametrize("make_lens", [_ideal_mirror, _ideal_before_a_fold])
+def test_an_ideal_mirror_and_a_folded_ideal_lens_are_named(tmp_path, make_lens):
+    """Mutation: the call put after a return of gaps_from_positions."""
+    built = make_lens()
+    _ideal_file(tmp_path / "old.json", built)
+    session = DesignSession(tmp_path)
+    lens = session._lenses[session.load_lens(path="old.json")["handle"]]
+    assert lens.surfaces[1].surface_type == "paraxial"
+    assert _value(lens.paraxial.f2()) == pytest.approx(_value(built.paraxial.f2()))
+
+
+def test_every_lens_from_data_is_built_by_lens_from_data():
+    """Mutation: ``Optic.from_dict`` called anywhere else in the package."""
+    root = Path(links.__file__).parents[1]
+    calls = {
+        path.relative_to(root).as_posix(): path.read_text(encoding="utf-8").count(
+            "Optic.from_dict("
+        )
+        for path in root.rglob("*.py")
+    }
+    assert {name: n for name, n in calls.items() if n} == {"design/links.py": 1}
+
+
+def test_no_other_surface_gets_a_kind(set_test_backend):
+    """Mutation: another kind set too."""
+    grid = be.array([[0.0, 1e-4], [1e-4, 0.0]])
+    kinds = [
+        {"surface_type": "standard"},
+        {"surface_type": "even_asphere", "coefficients": [1e-5]},
+        {"surface_type": "odd_asphere", "coefficients": [1e-5, 1e-6]},
+        {"surface_type": "polynomial", "coefficients": grid},
+        {"surface_type": "chebyshev", "coefficients": grid, "norm_x": 10, "norm_y": 10},
+        {"surface_type": "zernike", "coefficients": [0.0, 1e-3], "norm_radius": 10},
+        {"surface_type": "biconic", "radius_x": 40, "radius_y": 50},
+        {"surface_type": "toroidal", "radius_x": 40, "toroidal_coeffs_poly_y": [1e-5]},
+        {
+            "surface_type": "grating",
+            "grating_order": 1,
+            "grating_period": 20.0,
+            "groove_orientation_angle": 0.0,
+        },
+        {"surface_type": "abbe_lens", "f": 50},
+    ]
+    lens = Optic()
+    lens.surfaces.add(index=0, thickness=be.inf)
+    for index, kind in enumerate(kinds, 1):
+        lens.surfaces.add(index=index, thickness=5, **kind)
+    lens.surfaces.add(index=len(kinds) + 1)
+    assert type(lens.surfaces[10].interaction_model).__name__.startswith("Abbe")
+    for surface in lens.surfaces.surfaces:
+        surface.surface_type = None
+    links.name_ideal_lenses(lens)
+    assert [s.surface_type for s in lens.surfaces.surfaces] == [None] * 12
+
+
+def test_a_kind_that_is_there_is_not_replaced(set_test_backend):
+    """Mutation: ``is None`` left out."""
+    lens = _ideal_lens()
+    lens.surfaces[1].surface_type = "mine"
+    links.name_ideal_lenses(lens)
+    assert lens.surfaces[1].surface_type == "mine"
+
+
+@pytest.mark.usefixtures("numpy_entry")
+def test_the_ideal_lens_of_the_window_keeps_its_focal_length(make):  # noqa: F811
+    """Mutation: the call in _viewer_lens left out."""
+    wire = _without_kinds(_wire(_ideal_lens()))
+    session, _fake = make(lambda number, _viewer: _ok(number, copy.deepcopy(wire)))
+    handle = session.get_viewer_lens()["handle"]
+    assert _efl(session, handle) == pytest.approx(60.0)
+
+
+@pytest.mark.usefixtures("numpy_entry")
+@pytest.mark.parametrize("pickup", [False, True], ids=["no_link", "pickup"])
+def test_a_window_file_with_an_ideal_lens_loads_as_a_zoom(tmp_path, pickup):
+    """Mutations: the call in _table_zoom left out (no link); the call in
+    lens_without_links left out (pickup; red on 0.7.1 only, because a later
+    Optiland writes the kind).
+    """
+    lens = _ideal_and_glass()
+    if pickup:
+        lens.pickups.add(1, "thickness", 3, scale=0.4)
+    table = {
+        "schema": 1,
+        "fits": True,
+        "names": ["wide", "tele"],
+        "surfaces": [2, 4],
+        "gaps": [[15.0, 80.0], [40.0, 55.0]],
+        "active": 0,
+    }
+    gui = {"schema": 1, "multi_configuration": table}
+    _ideal_file(tmp_path / "old.json", lens, gui)
+    session = DesignSession(tmp_path)
+    loaded = session.load_lens(path="old.json")
+    assert loaded.get("zoom_positions") == 2, loaded["warnings"]
+    found = [_efl(session, loaded["handle"], position=i) for i in (0, 1)]
+    # 1 / f = 1 / 60 + 1 / 80 - d / (60 * 80), d = 10 + the gap after the stop
+    assert found == pytest.approx([4800 / 115, 4800 / 90], rel=1e-6)
+
+
+def _one_glass_and_ideal(f, *, aperture, t0=be.inf, in_front=False) -> Optic:
+    """The strong lens of tests/design/test_axial_beam.py with an ideal lens.
+
+    One glass of radius 10 mm and a flat back, the free stop behind it. The ideal
+    lens of focal length ``f`` stands behind the stop, or in front of the glass.
+    """
+    glass = {"radius": 10.0, "thickness": 8.0, "material": IdealMaterial(1.5168)}
+    ideal = {"surface_type": "paraxial", "f": f}
+    back = {"radius": be.inf, "thickness": 4.0}
+    if in_front:
+        stop = {"thickness": 6.0, "is_stop": True}
+        rows = [{**ideal, "thickness": 2.0}, glass, back, stop]
+    else:
+        stop = {"thickness": 2.0, "is_stop": True}
+        rows = [glass, back, stop, {**ideal, "thickness": 4.0}]
+    lens = Optic()
+    lens.surfaces.add(index=0, thickness=t0)
+    for index, row in enumerate(rows, 1):
+        lens.surfaces.add(index=index, **row)
+    lens.surfaces.add(index=len(rows) + 1)
+    lens.set_aperture(*aperture)
+    lens.fields.set_type("angle" if math.isinf(t0) else "object_height")
+    lens.fields.add(y=0.0)
+    lens.wavelengths.add(0.5876, is_primary=True)
+    lens.ray_tracer.set_aiming("robust")
+    return lens
+
+
+# name: the numbers of the lens, whether its beam is narrow
+AXIAL_LENSES = {
+    # without its power the image f-number asks for a wider beam, which folds
+    "f_number_sound": ({"f": 60.0, "aperture": ("imageFNO", 1.05)}, False),
+    # and here for a narrower one, which does not
+    "f_number_narrow": ({"f": -100.0, "aperture": ("imageFNO", 1.15)}, True),
+    # without its power the entrance pupil is put elsewhere
+    "near_sound": (
+        {"f": 30.0, "aperture": ("EPD", 20.0), "t0": 200.0, "in_front": True},
+        False,
+    ),
+    "near_narrow": (
+        {"f": -60.0, "aperture": ("EPD", 18.0), "t0": 60.0, "in_front": True},
+        True,
+    ),
+}
+
+
+@pytest.mark.usefixtures("numpy_entry")
+@pytest.mark.parametrize("name", list(AXIAL_LENSES))
+def test_the_axial_beam_of_a_file_with_an_ideal_lens_is_judged_right(tmp_path, name):
+    """Mutation: name_ideal_lenses names nothing."""
+    numbers, narrow = AXIAL_LENSES[name]
+    built = _one_glass_and_ideal(**numbers)
+    _ideal_file(tmp_path / "old.json", built)
+    session = DesignSession(tmp_path)
+    handle = session.load_lens(path="old.json")["handle"]
+    report = session.verify_lens(handle)
+    failed = [c["name"] for c in report["checks"] if c["status"] == "fail"]
+    as_built = verify_system(built)
+    assert (report["verdict"], failed) == (
+        as_built.verdict,
+        [c.name for c in as_built.checks if c.verdict == "fail"],
+    )
+    if narrow:
+        assert report["verdict"] == "fail"
+        assert "axial_beam" in failed
+    else:
+        assert report["verdict"] == "pass", report["why"]
+        assert "axial_beam" not in failed

@@ -10,6 +10,7 @@ import asyncio
 import copy
 import json
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -1628,7 +1629,10 @@ BAD_FILES = {
         _set(*_config(1, "aperture", "value"), value=7.0),
         _path(_config(1, "aperture", "value")),
     ),
-    "a key less": (_drop(*_config(2, "name")), _path(_config(2, "name"))),
+    "a key less": (
+        _drop(*_config(2, "fields", "telecentric")),
+        _path(_config(2, "fields", "telecentric")),
+    ),
     "0 for false": (
         _set(*_surface(1, 1, "is_stop"), value=0),
         _path(_surface(1, 1, "is_stop")),
@@ -1786,6 +1790,162 @@ def test_a_zoom_file_within_the_tolerance_is_taken(tmp_path, zoom_file, change):
     change(data)
     _, loaded = _load(tmp_path, data)
     assert loaded["zoom_positions"] == 3
+
+
+# --- a file of 0.7.1 and the keys a lens has besides --------------------------
+
+
+def _file_of_071() -> dict:
+    """A Cooke triplet with two positions, as save_lens wrote it on 0.7.1."""
+    path = Path(__file__).parent / "files" / "zoom_071.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_a_zoom_file_of_071_loads_with_its_names_and_gaps(tmp_path):
+    """Mutation (on a later Optiland): the rule for a None key left out."""
+    session, loaded = _load(tmp_path, _file_of_071())
+    table = session.describe_lens(loaded["handle"])["zoom"]
+    assert [row["name"] for row in table] == ["wide", "tele"]
+    assert [row["gaps"] for row in table] == [
+        pytest.approx({"2": 6.0, "4": 4.7}),
+        pytest.approx({"2": 9.0, "4": 7.0}),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("change", "keys"),
+    [
+        (_set, ("geometry", "radius")),
+        (_set, ("material_post", "name")),
+        (_drop, ("geometry", "conic")),
+        (_drop, ("thickness",)),
+        (_set, ("later_key",)),
+    ],
+    ids=["radius", "glass", "no conic", "no thickness", "a None key more"],
+)
+def test_a_changed_file_of_071_is_refused_with_the_path(tmp_path, change, keys):
+    """Mutations: every key the file lacks passed; a None key that only the file
+    has passed as well.
+    """
+    keys = _surface(1, 1, *keys)
+    data = _file_of_071()
+    if change is _drop:
+        _drop(*keys)(data)
+    else:
+        new = {"radius": 23.0, "name": "N-BK7", "later_key": None}[keys[-1]]
+        _set(*keys, value=new)(data)
+    (tmp_path / "bad.json").write_text(json.dumps(data), encoding="utf-8")
+    session = DesignSession(tmp_path)
+    text = _refused(lambda: session.load_lens(path="bad.json"), "unsupported_system")
+    assert _path(keys) + ". Fix:" in text, text
+
+
+@pytest.mark.parametrize("value", [0.0, False, "", []], ids=repr)
+def test_only_a_none_key_that_the_file_lacks_is_no_difference(value):
+    """Mutations: the rule left out; every key the file lacks passed; ``not``
+    in place of ``is None``; a None key that only the file has passed as well;
+    a key that both have passed when the lens holds None; ``return None`` in
+    place of ``continue``.
+    """
+    difference = zoom_module._difference
+    short = {"a": 1}
+    assert difference({"a": 1, "b": None}, short) is None
+    assert difference({"a": 1, "b": value}, short) == "/b"
+    assert difference(short, {"a": 1, "b": None}) == "/b"
+    assert difference({"a": 1, "b": None}, {"a": 1, "b": value}) == "/b"
+    assert difference({"s": [{"a": 1, "b": None}]}, {"s": [short]}) is None
+    assert difference({"s": [{"a": 1, "b": value}]}, {"s": [short]}) == "/s/0/b"
+    assert difference({"s": [short]}, {"s": [{"a": 1, "b": None}]}) == "/s/0/b"
+    held = {"s": [{"a": 1, "b": value}]}
+    assert difference({"s": [{"a": 1, "b": None}]}, held) == "/s/0/b"
+    assert difference({"a": None, "b": 1}, {"b": 2}) == "/b"
+    assert difference({"s": [{"a": None, "b": 1}]}, {"s": [{"b": 2}]}) == "/s/0/b"
+
+
+def test_only_the_kind_of_an_ideal_lens_that_the_file_lacks_is_no_difference():
+    """Mutations: the rule left out; the rule for every key; for every kind; a
+    kind that is null in the file taken as missing.
+    """
+    difference = zoom_module._difference
+    ideal = {"a": 1, "surface_type": "paraxial"}
+    assert difference(ideal, {"a": 1}) is None
+    assert difference({"s": [ideal]}, {"s": [{"a": 1}]}) is None
+    assert difference({"radius": 50.0}, {}) == "/radius"
+    assert difference({"surface_type": "standard"}, {}) == "/surface_type"
+    assert difference(ideal, {"a": 1, "surface_type": "standard"}) == "/surface_type"
+    assert difference(ideal, {"a": 1, "surface_type": None}) == "/surface_type"
+
+
+# An ideal lens of 60 mm, 10 mm to the stop, then a glass lens (n = 1.5, R = 40
+# on its front: 80 mm, principal plane there) at g = 15 or 40 mm behind the stop:
+# f = 60 * 80 / (60 + 80 - (10 + g)); the stop's semi-diameter is f / 5 / 2 (the
+# image F/5 beam) * (1 - 10 / 60).
+_IDEAL_EFL = [4800 / 115, 4800 / 90]
+_IDEAL_STOP = (
+    "stop_size: the stop's semi-diameter is wide 3.478, tele 4.444 mm, so it needs "
+    "an iris that changes with the zoom."
+)
+
+
+def _ideal_zoom_of_071() -> dict:
+    """The zoom of that lens, as save_lens wrote it on 0.7.1."""
+    path = Path(__file__).parent / "files" / "zoom_ideal_071.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert "surface_type" not in path.read_text(encoding="utf-8")
+    return data
+
+
+def _efls(session, handle) -> list[float]:
+    return [
+        session.evaluate(handle, ["efl_mm"], position=i)["rows"][0]["value"]
+        for i in (0, 1)
+    ]
+
+
+def test_a_zoom_file_with_an_ideal_lens_keeps_its_focal_lengths(tmp_path):
+    """Mutations: the call in read_zoom left out; on a later Optiland, the rule
+    for a surface_type the file lacks left out.
+    """
+    session, loaded = _load(tmp_path, _ideal_zoom_of_071())
+    assert loaded["zoom_positions"] == 2
+    assert loaded["warnings"] == [_IDEAL_STOP]
+    assert _efls(session, loaded["handle"]) == pytest.approx(_IDEAL_EFL, rel=1e-6)
+
+
+def test_a_zoom_with_an_ideal_lens_is_saved_and_loaded_the_same(tmp_path):
+    """Mutation: the call in read_zoom left out."""
+    session, loaded = _load(tmp_path, _ideal_zoom_of_071())
+    session.save_lens(loaded["handle"], "again.json")
+    again = session.load_lens(path="again.json")
+    assert again["warnings"] == loaded["warnings"] == [_IDEAL_STOP]
+    assert _efls(session, again["handle"]) == pytest.approx(_IDEAL_EFL, rel=1e-6)
+
+
+def _thicknesses(*values) -> dict:
+    return {"surface_group": {"surfaces": [{"thickness": v} for v in values]}}
+
+
+def test_only_a_stored_0_for_the_object_is_no_difference():
+    """Mutations: the second rule left out; the second rule for every surface;
+    ``held <= 0``; a float 0 only; the rule for every value of the object's surface.
+    """
+    difference = zoom_module._difference
+    object_path = "/surface_group/surfaces/0/thickness"
+    for built in (np.inf, 200.0):
+        assert difference(_thicknesses(built), _thicknesses(0.0)) is None
+        assert difference(_thicknesses(built), _thicknesses(0)) is None
+        assert difference(_thicknesses(built), _thicknesses(-5.0)) == object_path
+        assert difference(_thicknesses(built), _thicknesses(5.0)) == object_path
+    assert difference(_thicknesses(0.0), _thicknesses(5.0)) == object_path
+    assert difference(_thicknesses(200.0), _thicknesses(False)) == object_path
+    assert difference(_thicknesses(1.0, 200.0), _thicknesses(1.0, 0.0)) == (
+        "/surface_group/surfaces/1/thickness"
+    )
+    near, moved = (
+        {"surface_group": {"surfaces": [{"geometry": {"cs": {"z": z}}}]}}
+        for z in (-200.0, 0.0)
+    )
+    assert difference(near, moved) == "/surface_group/surfaces/0/geometry/cs/z"
 
 
 def test_a_file_of_multiconfiguration_itself_is_refused(tmp_path):

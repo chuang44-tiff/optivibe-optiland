@@ -15,6 +15,7 @@ pytest.importorskip("PySide6")
 import numpy as np  # noqa: E402
 import optiland.backend as be  # noqa: E402
 from optiland.fileio import save_optiland_file  # noqa: E402
+from optiland.materials import IdealMaterial  # noqa: E402
 from optiland.optic import Optic  # noqa: E402
 from optiland.samples.objectives import CookeTriplet  # noqa: E402
 
@@ -23,7 +24,9 @@ from optivibe_optiland.multiconfig import (  # noqa: E402
     ConfigurationTable,
     configuration_state,
 )
+from optivibe_optiland.session import DesignSession  # noqa: E402
 from test_viewer_mcp import shown_window  # noqa: E402, F401
+from test_viewer_pull import _call  # noqa: E402
 
 pytestmark = pytest.mark.usefixtures("numpy_entry")
 
@@ -83,6 +86,23 @@ def _near_object() -> Optic:
     return lens
 
 
+def _datum_lens() -> Optic:
+    """Object 200 mm in front of surface 1 at z = 7; gaps 5 and 75, stored."""
+    lens = Optic()
+    add = lens.surfaces.add
+    add(index=0, z=-193.0)
+    add(index=1, z=7.0, radius=50.0, material="N-BK7", is_stop=True)
+    add(index=2, z=12.0, radius=-50.0)
+    add(index=3, z=87.0)
+    lens.set_aperture("EPD", 5.0)
+    lens.fields.set_type("object_height")
+    lens.fields.add(y=0.0)
+    lens.wavelengths.add(0.55, is_primary=True)
+    for surface, gap in zip(lens.surfaces.surfaces, (200.0, 5.0, 75.0)):
+        surface.thickness = gap
+    return lens
+
+
 def _set_gap(connector, surface, value) -> None:
     connector.set_surface_data(surface, connector.COL_THICKNESS, repr(value))
 
@@ -124,6 +144,21 @@ def test_an_old_file_keeps_its_gaps_at_the_first_edit(
     connector.undo()
     assert _gaps(connector.get_optic())[1:] == pytest.approx(want[1:], abs=1e-9)
     assert _stored(connector.get_optic()) == opened
+
+
+def test_an_opened_near_object_lens_has_surface_1_at_0(
+    tmp_path, make_viewer, connector
+):
+    """Mutation: the connection left out."""
+    make_viewer(tmp_path)
+    path = tmp_path / "near_datum.json"
+    save_optiland_file(_datum_lens(), str(path))
+    connector.load_optic_from_file(str(path))
+    assert connector.get_current_filepath() == str(path)
+    lens = connector.get_optic()
+    assert _z(lens) == [-200.0, 0.0, 5.0, 80.0]
+    assert _stored(lens) == [200.0, 5.0, 75.0]
+    assert not connector.is_modified()
 
 
 def test_the_table_inside_an_old_file_is_there_and_fits(
@@ -252,3 +287,113 @@ def test_a_viewer_that_is_gone_leaves_an_opened_lens_alone(
     assert connector.get_current_filepath() == str(path)
     stored = _stored(connector.get_optic())
     assert stored[1:] == [0.0] * (len(stored) - 1)
+
+
+# -- an ideal lens --------------------------------------------------------------
+
+# an ideal lens of 60 mm and a glass lens of 80 mm, 10 mm + the first gap apart
+IDEAL_EFL = [4800 / 115, 4800 / 90]
+IDEAL_TABLE = ConfigurationTable(("wide", "tele"), (2,), ((15.0,), (40.0,)))
+# The gap to the paraxial focus: f (1 - d / 60) behind the rear principal plane of
+# the glass lens, which lies 4 / 1.5 in front of the back of that lens.
+SOLVED_GAPS = [
+    f * (1 - d / 60) - 4 / 1.5 for f, d in zip(IDEAL_EFL, (25, 50), strict=True)
+]
+# an ideal lens without its power leaves the glass lens alone
+UNNAMED_GAP = 80 - 4 / 1.5
+
+
+def _ideal_zoom_lens() -> Optic:
+    """An ideal lens, the stop, a glass lens; a solve holds the focus."""
+    lens = Optic()
+    add = lens.surfaces.add
+    add(index=0, thickness=be.inf)
+    add(index=1, surface_type="paraxial", f=60, thickness=10)
+    add(index=2, thickness=15, is_stop=True)
+    add(index=3, radius=40, thickness=4, material=IdealMaterial(1.5))
+    add(index=4, thickness=80)
+    add(index=5)
+    lens.set_aperture("imageFNO", 5.0)
+    lens.fields.set_type("angle")
+    lens.fields.add(y=0)
+    lens.fields.add(y=3)
+    lens.wavelengths.add(0.55, is_primary=True)
+    lens.solves.add("marginal_ray_height", 5, height=0.0)
+    lens.updater.update()
+    return lens
+
+
+def _f2(lens) -> float:
+    return float(be.to_numpy(lens.paraxial.f2()).ravel()[0])
+
+
+def _behind(lens) -> float:
+    """The gap in front of the image, from the positions."""
+    # a solve leaves its position as an array of one
+    z = [
+        float(np.ravel(be.to_numpy(lens.surfaces[k].geometry.cs.z))[0]) for k in (4, 5)
+    ]
+    return z[1] - z[0]
+
+
+def _at_the_second_position(connector) -> None:
+    connector.load_optic_from_object(_ideal_zoom_lens())
+    state = configuration_state(connector)
+    state.set_table(IDEAL_TABLE)
+    assert state.activate(1), state.reason
+    assert _behind(connector.get_optic()) == pytest.approx(SOLVED_GAPS[1], rel=1e-6)
+
+
+def test_the_slot_that_takes_the_gaps_names_an_ideal_lens(
+    tmp_path, make_viewer, connector
+):
+    """Mutation: the call in _take_gaps left out. The slot is called alone:
+    Optiland's lens editor would name the lens on screen as well.
+    """
+    viewer = make_viewer(tmp_path)
+    connector.load_optic_from_object(_ideal_zoom_lens())
+    lens = connector.get_optic()
+    lens.surfaces[1].surface_type = None
+    viewer._take_gaps()
+    assert lens.surfaces[1].surface_type == "paraxial"
+    assert _f2(lens) == pytest.approx(IDEAL_EFL[0], rel=1e-6)
+
+
+def test_the_lens_made_for_the_position_on_screen_has_its_ideal_lens(
+    tmp_path, make_viewer, connector
+):
+    """Mutations: ``Optic.from_dict`` in _place_table; the name given after
+    _give_gaps, so that the solve runs without the ideal lens's power.
+    """
+    viewer = make_viewer(tmp_path)
+    _at_the_second_position(connector)
+    arriving = _ideal_zoom_lens()
+    arriving.surfaces[1].surface_type = None
+    unnamed = Optic.from_dict(arriving.to_dict())
+    unnamed.updater.set_thickness(40.0, 2)
+    unnamed.updater.update()
+    assert _behind(unnamed) == pytest.approx(UNNAMED_GAP, rel=1e-6)
+
+    placed, found, column = viewer._place_table(arriving, IDEAL_TABLE)
+    assert (found, column) == (IDEAL_TABLE, 1) and placed is not arriving
+    assert placed.surfaces[1].surface_type == "paraxial"
+    assert _f2(placed) == pytest.approx(IDEAL_EFL[1], rel=1e-6)
+    assert _behind(placed) == pytest.approx(SOLVED_GAPS[1], rel=1e-6)
+
+
+def test_the_agent_gets_the_solved_gap_of_a_zoom_with_an_ideal_lens(
+    tmp_path, make_viewer, connector, pump_until
+):
+    """Mutation: ``Optic.from_dict`` in _first_position, which solves the first
+    position on a copy. Red on 0.7.1 only: a later Optiland writes the kind.
+    """
+    make_viewer(tmp_path)
+    _at_the_second_position(connector)
+    session = DesignSession(tmp_path)
+    try:
+        result = _call(pump_until, session.get_viewer_lens)
+        lens = session._get(result["handle"])
+    finally:
+        session.close()
+    assert [row["gaps"]["2"] for row in result["zoom"]] == [15.0, 40.0]
+    assert _behind(lens) == pytest.approx(SOLVED_GAPS[0], rel=1e-6)

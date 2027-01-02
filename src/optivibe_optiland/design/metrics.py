@@ -33,6 +33,7 @@ from optivibe_optiland.design.verify import (
     _stop_glass,
     field_within_tolerance,
     in_air,
+    lost_rays,
     object_distance,
     verify_system,
 )
@@ -307,7 +308,7 @@ def _blur(
         distribution="hexapolar",
     )
     x, y, i = _arr(rays.x), _arr(rays.y), _arr(rays.i)
-    _refuse_failed(x, y, i, hy, wavelength)
+    _refuse_failed(x, y, i, lost_rays(lens), hy, wavelength)
     keep = np.isfinite(x) & np.isfinite(y) & np.isfinite(i) & (i > 0)
     if keep.sum() < 4:
         raise MetricRefused(
@@ -576,23 +577,28 @@ def _require_no_failed_rays(
     rays = lens.trace(
         Hx=0.0, Hy=hy, wavelength=wavelength, num_rays=6, distribution="hexapolar"
     )
-    _refuse_failed(_arr(rays.x), _arr(rays.y), _arr(rays.i), hy, wavelength, what)
+    x, y, i = _arr(rays.x), _arr(rays.y), _arr(rays.i)
+    _refuse_failed(x, y, i, lost_rays(lens), hy, wavelength, what)
 
 
 def _refuse_failed(
     x: np.ndarray,
     y: np.ndarray,
     i: np.ndarray,
+    lost: np.ndarray,
     hy: float,
     wavelength: float,
     what: str = "wavefront",
     hx: float = 0.0,
 ) -> None:
-    """Refuse a traced bundle in which a ray with intensity is not finite.
+    """Refuse a traced bundle in which a ray failed.
+
+    A ray failed when it is not finite at the image while it has intensity, or
+    when ``lost`` (:func:`~optivibe_optiland.design.verify.lost_rays`) says so.
 
     The message names Hx only when it is not 0.
     """
-    if (~(np.isfinite(x) & np.isfinite(y)) & (i != 0)).any():
+    if (~(np.isfinite(x) & np.isfinite(y)) & (i != 0)).any() or lost.any():
         at = "" if hx == 0.0 else f"Hx = {_num(hx)}, "
         raise MetricRefused(
             f"rays at wavelength {wavelength:g} um fail (non-finite) at {at}Hy = "
@@ -628,7 +634,7 @@ def _wfe_one(lens: Optic, hy: float, wavelength: float) -> float:
     )
     # the same trace as Wavefront's, to read the rays themselves
     rays = lens.trace(0.0, hy, wavelength, None, quadrature)
-    if _quadrature_ray_failed(rays, intensity):
+    if _quadrature_ray_failed(rays, intensity) or lost_rays(lens).any():
         raise MetricRefused(
             f"rays at wavelength {wavelength:g} um fail (non-finite) at Hy = "
             f"{_num(hy)}; the wavefront would be measured on a subset"
@@ -722,7 +728,7 @@ def _referred_wavefront(
     rays = lens.trace(hx, hy, wavelength, None, quadrature)
     l_cos, m_cos, n_cos = (_arr(value) for value in (rays.L, rays.M, rays.N))
     intensity = _arr(data.intensity)
-    if _quadrature_ray_failed(rays, intensity):
+    if _quadrature_ray_failed(rays, intensity) or lost_rays(lens).any():
         raise MetricRefused(
             f"rays at wavelength {wavelength:g} um fail at Hx = {_num(hx)}, Hy = "
             f"{_num(hy)}; the wavefront would be measured on a subset"
@@ -901,7 +907,7 @@ def rms_spot_polychromatic(
     for wavelength, weight in colors:
         rays = lens.trace(hx, hy, wavelength, None, quadrature)
         x, y, i = _arr(rays.x), _arr(rays.y), _arr(rays.i)
-        _refuse_failed(x, y, i, hy, wavelength, "spot", hx=hx)
+        _refuse_failed(x, y, i, lost_rays(lens), hy, wavelength, "spot", hx=hx)
         keep = np.isfinite(x) & np.isfinite(y) & np.isfinite(i) & (i > 0)
         xs.append(x[keep])
         ys.append(y[keep])

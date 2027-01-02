@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 import optiland.backend as be
+from optiland.interactions import ThinLensInteractionModel
 from optiland.optic import Optic
 from optiland.paraxial_path import (
     UnsupportedParaxialGeometryError,
@@ -95,7 +96,38 @@ def lens_without_links(data: dict[str, Any]) -> tuple[Optic, list[str]]:
         for cs, value in zip(systems, z, strict=True):
             cs["z"] = value - z[1]
 
-    return Optic.from_dict(data), texts
+    return lens_from_data(data), texts
+
+
+def lens_from_data(data: dict[str, Any]) -> Optic:
+    """Build a lens from its dictionary; an ideal lens keeps its focal length.
+
+    Every lens is rebuilt here: ``Optic.from_dict`` of 0.7.1 loses surface kinds.
+
+    Args:
+        data: A lens as ``Optic.to_dict`` writes it.
+
+    Returns:
+        The lens, its ideal lenses named.
+    """
+    lens = Optic.from_dict(data)
+    name_ideal_lenses(lens)
+    return lens
+
+
+def name_ideal_lenses(lens: Optic) -> None:
+    """Give each ideal lens of a lens that comes in its surface kind, in place.
+
+    Optiland 0.7.1 does not save the kind of a surface, and its paraxial trace
+    asks for it: a loaded ideal lens had no power.
+
+    Args:
+        lens: A lens that comes in.
+    """
+    for surface in lens.surfaces.surfaces:
+        model = getattr(surface, "interaction_model", None)
+        if surface.surface_type is None and isinstance(model, ThinLensInteractionModel):
+            surface.surface_type = "paraxial"
 
 
 def gaps_from_positions(lens: Optic) -> None:
@@ -104,7 +136,9 @@ def gaps_from_positions(lens: Optic) -> None:
     The lens is changed in place. It is left as it is when it has fewer than 2
     surfaces, a position that is no finite number (the object at minus infinity
     aside), a ``reference_cs``, or a beam that leaves the z axis. When a value
-    was changed, surface 1 is also put at z = 0.
+    was changed, or the object is at a finite distance, surface 1 is also put at
+    z = 0: Optiland does so at the first changed gap and leaves the object where
+    it is.
 
     Args:
         lens: A lens that comes in.
@@ -140,7 +174,7 @@ def gaps_from_positions(lens: Optic) -> None:
         if not math.isclose(stored, gap, rel_tol=0.0, abs_tol=near):
             surface.thickness = gap
             changed = True
-    if changed and z[1] != 0:
+    if (changed or math.isfinite(z[0])) and z[1] != 0:
         for surface, value in zip(surfaces, z, strict=True):
             surface.geometry.cs.z = be.array(value - z[1])
 

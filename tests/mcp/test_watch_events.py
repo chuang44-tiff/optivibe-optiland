@@ -485,6 +485,9 @@ def test_each_lens_tool_publishes_exactly_one_lens_event(tmp_path, tool, monkeyp
         handle = call()
         events = _await(viewer, tool)
         lenses = _only(events, "lens")
+        if tool in ("optimize", "ramp_aperture"):  # a run says its lens first
+            ran = lenses.pop(0)
+            assert (ran["tool"], ran["handle"], ran["for_run"]) == (tool, handle, True)
         calls = _only(events, "call")
         assert [event["tool"] for event in lenses] == [tool]
         assert [event["handle"] for event in lenses] == [handle]
@@ -732,7 +735,8 @@ def test_a_run_opens_and_closes_around_its_steps(tmp_path, monkeypatch):
         viewer.reset()
         _stub_minimize(monkeypatch, steps=1)
         result = session.optimize(handle, ONE_RADIUS, [RMS], floors=None)
-        events = _await(viewer, "optimize")
+        first, *events = _await(viewer, "optimize")
+        assert (first["event"], first["for_run"]) == ("lens", True)
         assert [event["event"] for event in events] == [
             "run",
             "setup",
@@ -753,7 +757,7 @@ def test_a_run_opens_and_closes_around_its_steps(tmp_path, monkeypatch):
         assert events[2]["iter"] == 1
         assert isinstance(events[2]["merit"], float)
         assert set(events[2]) == STEP_KEYS
-        seqs = [event["seq"] for event in events]
+        seqs = [event["seq"] for event in (first, *events)]
         assert seqs == list(range(seqs[0], seqs[0] + len(seqs))), seqs
         assert events[4]["seq"] == events[0]["seq"] + 4
         assert events[5]["seq"] == events[0]["seq"] + 5
@@ -776,7 +780,8 @@ def test_a_run_that_raises_still_closes_itself(tmp_path, monkeypatch):
         monkeypatch.setattr(session_module, "optimize_and_verify", explode)
         with pytest.raises(ValueError, match=r"^\[optic_refused\]"):
             session.optimize(handle, ONE_RADIUS, [RMS], floors=None)
-        events = _await(viewer, "optimize")
+        first, *events = _await(viewer, "optimize")
+        assert (first["event"], first["for_run"]) == ("lens", True)
         kinds = [event["event"] for event in events]
         assert kinds == ["run", "setup", "run", "call"]
         assert events[0]["state"] == "start"
@@ -818,7 +823,8 @@ def test_a_run_start_that_cannot_be_sent_leaves_nothing_armed(tmp_path, monkeypa
         with pytest.raises(RuntimeError, match="run start"):
             session.optimize(handle, ONE_RADIUS, [RMS], floors=None)
         assert session._watch.is_active() is False
-        events = _await(viewer, "optimize")
+        first, *events = _await(viewer, "optimize")
+        assert (first["event"], first["for_run"]) == ("lens", True)
         assert [event["event"] for event in events] == ["run", "call"]
         assert events[0]["state"] == "end"
         assert events[0]["stop_reason"] is None
@@ -851,7 +857,8 @@ def test_a_ramp_start_that_cannot_be_sent_leaves_nothing_armed(tmp_path, monkeyp
             )
         assert session._watch_ramp is None
         assert session._watch.is_active() is False
-        events = _await(viewer, "ramp_aperture")
+        first, *events = _await(viewer, "ramp_aperture")
+        assert (first["event"], first["for_run"]) == ("lens", True)
         assert [event["event"] for event in events] == ["run", "call"]
         assert events[0]["state"] == "end"
         # the session is still usable: the next ramp opens its run properly
@@ -890,7 +897,8 @@ def test_a_restored_run_still_publishes_the_lens_kept(tmp_path, monkeypatch):
         events = _await(viewer, "optimize")
         assert result["restored"] is True
         assert result["verdict"] in ("fail", "refused")
-        (lens,) = _only(events, "lens")
+        ran, lens = _only(events, "lens")
+        assert ran["for_run"] is True
         assert lens["tool"] == "optimize"
         assert json.dumps(lens["optic"], sort_keys=True) == before
         assert _wire(session._get(handle)) == before
@@ -1045,8 +1053,9 @@ def test_the_ramp_opens_one_run_and_never_names_its_trial_key(
             ("end", "ramp_aperture"),
         ]
         assert runs[1]["stop_reason"] == result["stop_reason"]
-        assert len(_only(events, "lens")) == 1
-        assert _only(events, "lens")[0]["handle"] == handle
+        ran, lens = _only(events, "lens")  # the run's, then the result
+        assert (ran["for_run"], "for_run" in lens) == (True, False)
+        assert lens["handle"] == handle
         assert len(_only(events, "call")) == 1
         for event in events:
             assert "ramp:trial" not in json.dumps(event)
@@ -1570,6 +1579,8 @@ def test_a_run_sends_its_whole_setup_and_physical_values(tmp_path, monkeypatch):
     finally:
         session.close()
         viewer.close()
+    first, *events = events
+    assert (first["event"], first["for_run"]) == ("lens", True)
     kinds = [event["event"] for event in events]
     steps = _only(events, "step")
     assert steps

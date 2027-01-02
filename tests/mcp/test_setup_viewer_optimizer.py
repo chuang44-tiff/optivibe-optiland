@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import optiland.backend as be
 import pytest
+from optiland.materials import IdealMaterial
 from optiland.optic import Optic
 from optiland.optimization import CancelToken
 from optiland.optimization.operand.operand import operand_registry
@@ -134,6 +135,7 @@ _SETUP = ("setup", None, None)
 
 def _events_of_a_run(tool, *inside):
     return [
+        ("lens", tool, None),  # which lens the run is on
         ("run", tool, "start"),
         *inside,
         ("run", tool, "end"),
@@ -1355,3 +1357,42 @@ def test_a_gap_of_the_lens_is_not_refused_by_that_rule(window, surface):
         _edge_setup(session, surface)
     except ValueError as exc:
         assert "starts no gap" not in str(exc)
+
+
+def test_an_edge_behind_an_ideal_lens_is_judged_with_its_power():
+    """An ideal lens of 60 mm, the stop, a glass whose front has R = 40: the edge
+    is read at the paraxial heights, about 3.28 mm with the ideal lens's power
+    (edge 3.87 mm) and 4.79 mm without it (3.71 mm). Mutation: ``Optic.from_dict``
+    in _window_edges.
+    """
+    lens = Optic()
+    add = lens.surfaces.add
+    add(index=0, thickness=be.inf)
+    add(index=1, surface_type="paraxial", f=60, thickness=10)
+    add(index=2, thickness=15, is_stop=True)
+    add(index=3, radius=40, thickness=4, material=IdealMaterial(1.5))
+    add(index=4, thickness=80)
+    add(index=5)
+    lens.set_aperture("EPD", 8.0)
+    lens.fields.set_type("angle")
+    lens.fields.add(y=0)
+    lens.fields.add(y=3)
+    lens.wavelengths.add(0.55, is_primary=True)
+    lens.updater.update_paraxial()
+    read = operand_registry.get("edge_thickness")
+    data = lens.to_dict()
+    for surface in data["surface_group"]["surfaces"]:
+        surface.pop("surface_type", None)  # as 0.7.1 writes it
+    unnamed = Optic.from_dict(copy.deepcopy(data))
+    assert float(be.to_numpy(read(optic=unnamed, surface_number=3))) < 3.8
+    floor = SimpleNamespace(
+        operand_type="edge_thickness",
+        input_data={"surface_number": 3},
+        min_val=3.8,
+        max_val=None,
+        value=float(be.to_numpy(read(optic=lens, surface_number=3))),
+    )
+    assert floor.value > 3.8
+    problem = SimpleNamespace(operands=SimpleNamespace(operands=[floor]))
+    said = ses._window_edges(lens, ses.json_safe(data), problem, [floor], [])
+    assert said is None and problem.operands.operands == [floor]

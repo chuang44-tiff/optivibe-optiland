@@ -224,6 +224,67 @@ def test_what_a_later_commit_removes_is_still_found(repository):
     assert repository.said() == []
 
 
+@pytest.mark.parametrize("way", ["utf-16-le", "utf-16-be", "-diff", "binary"])
+def test_a_text_that_git_takes_as_binary_is_read(repository, way):
+    """Caught: the added lines taken from a patch, which has none of such a file."""
+    wide = way.startswith("utf")
+    if not wide:
+        repository.commit("more", ".gitattributes", f"*.txt {way}\n")
+    file = repository.root / "w.txt"
+
+    def commit(text: str) -> None:
+        file.write_bytes(f"\ufeff{text}".encode(way) if wide else text.encode())
+        repository.git("add", "w.txt")
+        repository.git("commit", "-q", "-m", "more")
+
+    commit(f"one\n{PRIVATE}\n")
+    assert repository.said() == [f"added lines: {MAIL}"]
+    repository.git("rm", "-q", "w.txt")
+    repository.git("commit", "-q", "-m", "less")
+    assert personal.in_files(repository.root) == []
+    assert repository.said() == [f"added lines: {MAIL}"]
+    # what the base has already is not said again
+    repository.git("reset", "-q", "--hard", "HEAD~1")
+    repository.git("branch", "-f", "base")
+    commit(f"two\n{PRIVATE}\n")
+    assert repository.said() == []
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        # caught: a NUL anywhere taken as a picture
+        b"line\n" * 2000 + PRIVATE.encode() + b"\nx\0y\n",
+        # caught: a file that begins like UTF-16 read in that way only
+        b"\xff\xfe " + PRIVATE.encode() + b"\n",
+        "\ufeffone\n".encode("utf-16-le") + PRIVATE.encode() + b"\n",
+    ],
+    ids=["late_nul", "not_utf_16", "two_kinds"],
+)
+def test_a_text_with_odd_bytes_is_read(repository, data):
+    (repository.root / "log.txt").write_bytes(data)
+    found = personal.in_files(repository.root)
+    assert [line.rpartition(": ")[2] for line in found] == [MAIL]
+    repository.git("add", "log.txt")
+    repository.git("commit", "-q", "-m", "more")
+    assert repository.said() == [f"added lines: {MAIL}"]
+
+
+def test_a_renamed_file_is_read_as_a_new_one(repository):
+    repository.commit("more", "b.txt", f"{PRIVATE}\n")
+    repository.git("branch", "-f", "base")
+    repository.git("mv", "b.txt", "c.txt")
+    repository.git("commit", "-q", "-m", "rename")
+    assert repository.said() == [f"added lines: {MAIL}"]
+
+
+def test_a_picture_in_a_commit_is_not_read(repository):
+    (repository.root / "p.png").write_bytes(b"\0 " + PRIVATE.encode() + b"\n")
+    repository.git("add", "p.png")
+    repository.git("commit", "-q", "-m", "more")
+    assert repository.said() == []
+
+
 def test_the_name_of_a_file_is_read_in_each_commit(repository):
     repository.git("mv", "a.txt", f"{PRIVATE}.txt")
     repository.git("commit", "-q", "-m", "rename")

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+from dataclasses import fields
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -35,6 +36,7 @@ import optiland.backend as be
 from optiland import operand_registry
 from optiland.distribution import SobolDistribution
 from optiland.multiconfig import MultiConfiguration
+from optiland.optimization.operand import Operand
 from optiland.paraxial_path import (
     UnsupportedParaxialGeometryError,
     require_global_z_geometry,
@@ -56,6 +58,7 @@ from optivibe_optiland.design.metrics import (
     rms_wfe_polychromatic,
 )
 from optivibe_optiland.design.result import numpy_backend
+from optivibe_optiland.design.verify import lost_rays
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -65,6 +68,8 @@ if TYPE_CHECKING:
 _PERCENTILES = (50, 90, 98)
 # The tolerance types whose error is sized over a surface's semi-aperture.
 FORM_TYPES = ("fringes", "irregularity")
+# The tolerance types that make one side of the picture worse and the other better.
+SIDE_TYPES = ("surface_tilt", "surface_decenter", "element_tilt", "element_decenter")
 # Rays of the pattern every rms_spot_size operand of one color is traced on.
 _SPOT_RAYS = 1024
 # A summed ray-slope variance at or under this is a collimated or empty bundle.
@@ -144,6 +149,43 @@ for _name, _operand in (
         _operand,
         overwrite=getattr(operand_registry.get(_name), "__module__", None) == __name__,
     )
+
+
+def _checked(metric: Callable[..., Any], data: dict) -> Any:
+    """Return what ``metric`` gives, or NaN when a ray of its trace is lost.
+
+    Optiland's wavefront of one color leaves out rays without a value. The record
+    of the surfaces is emptied first, so that it says nothing of an earlier trace.
+
+    Args:
+        metric: An operand that traces the chief ray first and its pattern last.
+        data: Its keywords; ``optic`` is the lens it reads.
+
+    Returns:
+        The value of ``metric``, the same bits, or NaN when a ray is lost (see
+        :func:`~optivibe_optiland.design.verify.lost_rays`).
+
+    Raises:
+        ValueError: The metric's own, when no ray of its trace is lost.
+    """
+    optic = data["optic"]
+    optic.surfaces.reset()
+    try:
+        value = metric(**data)
+    except ValueError:
+        if not lost_rays(optic).any():
+            raise
+        return math.nan
+    return math.nan if lost_rays(optic).any() else value
+
+
+class _CheckedOperand(Operand):
+    """Optiland's ``Operand``, with the value NaN when a ray of its trace is lost."""
+
+    @property
+    def value(self) -> Any:
+        """The value of the operand, NaN when a ray is lost."""
+        return _checked(operand_registry.get(self.operand_type), self.input_data)
 
 
 class _StopRun(Exception):
@@ -307,8 +349,10 @@ class RefocusCompensator:
     positive intensity, weighted by intensity times quadrature weight, give the
     z shift that minimises their RMS spot about its centroid.
 
-    The result is exact for a flat image surface normal to z. A tilted or curved
-    image surface gets its vertex at the best flat plane.
+    The rays are followed in the medium in front of the image, which may be glass;
+    that medium is taken as uniform. The result is exact for a flat image surface
+    normal to z. A tilted or curved image surface gets its vertex at the best flat
+    plane.
 
     Args:
         optic: The optic whose image surface is moved.
@@ -363,15 +407,22 @@ class RefocusCompensator:
             wavelength=float(self.optic.primary_wavelength),
             distribution=quadrature,
         )
+        indices = self.optic.surfaces.n(float(self.optic.primary_wavelength))
+        front, behind = (float(n) for n in np.ravel(be.to_numpy(indices))[-2:])
+        landing = ahead = rays
+        if front != behind:
+            # The records, since the returned rays of a ray that is totally
+            # reflected at the image have neither a direction nor a landing point.
+            landing, ahead = self.optic.surfaces[-1], self.optic.surfaces[-2]
         x, y, z, l_cos, m_cos, n_cos, intensity, area = (
             np.asarray(be.to_numpy(value), dtype=float)
             for value in (
-                rays.x,
-                rays.y,
-                rays.z,
-                rays.L,
-                rays.M,
-                rays.N,
+                landing.x,
+                landing.y,
+                landing.z,
+                ahead.L,
+                ahead.M,
+                ahead.N,
                 rays.i,
                 quadrature.weights,
             )
@@ -568,7 +619,10 @@ def nominal_values(
             if spot is None and _needs_pattern(row):
                 spot = _spot_pattern()
             kind, data = _operand_input(optic, row, spot)
-            values.append(_finite(operand_registry.get(kind)(**data)))
+            metric = operand_registry.get(kind)
+            one_color = kind == "rms_wavefront"
+            value = _checked(metric, data) if one_color else metric(**data)
+            values.append(_finite(value))
         except Exception:  # noqa: BLE001 - this row has no value
             values.append(None)
     return values
@@ -670,6 +724,11 @@ def _build(
             at = row["position"]
             tolerancing.add_operand(
                 *_operand_input(positions[at], row, spot), configuration=at
+            )
+        added = tolerancing.operands[-1]
+        if added.operand_type == "rms_wavefront":
+            tolerancing.operands[-1] = _CheckedOperand(
+                **{f.name: getattr(added, f.name) for f in fields(added)}
             )
     sized = (
         contextlib.nullcontext()
@@ -1344,7 +1403,8 @@ def run_inverse(
         before it was finished), ``max_change``, ``max_factor``,
         ``tolerances``, ``tolerances_total``, ``tolerances_covered`` (rows
         returned, failed ones included), ``rows``, the ``compensator`` name,
-        ``stop_reason`` and ``run_time_s``.
+        ``stop_reason``, ``run_time_s`` and ``sided_limits``: whether a
+        tolerance of :data:`SIDE_TYPES` has limits.
 
     Raises:
         ValueError: If the nominal lens has no focus or a limited operand of it
@@ -1374,6 +1434,7 @@ def run_inverse(
     listed = _read_back(tolerancing)
     labels = [f"{i}: {operand}" for i, operand in enumerate(tolerancing.operands)]
     whole = list(tolerancing.perturbations)
+    sided = tuple(tolerance_registry.get(name) for name in SIDE_TYPES)
     nominal = None
     rows: list[dict[str, Any]] = []
     stop = "done"
@@ -1400,4 +1461,10 @@ def run_inverse(
         "compensator": compensator,
         "stop_reason": stop,
         "run_time_s": _finite(clock() - started),
+        "sided_limits": any(
+            # a zoom wraps the type: its members are those of the positions
+            isinstance(getattr(one.type, "members", (one.type,))[0], sided)
+            and row["reason"] is None
+            for one, row in zip(whole, rows, strict=False)
+        ),
     }
